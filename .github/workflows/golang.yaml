@@ -13,17 +13,17 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  GOLANGVERSION: 1.27.1
+  GOLANGVERSION: 1.27.4
 
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version: ${{ env.GOLANGVERSION }}
-      - uses: actions/checkout@v4
-      - uses: actions/cache@v4
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
         with:
           path: |
             ~/go/pkg/mod
@@ -38,20 +38,20 @@ jobs:
   vulncheck:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version: ${{ env.GOLANGVERSION }}
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: 0xProject/setup-govulncheck@v2
       - run: govulncheck ./...
 
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version: ${{ env.GOLANGVERSION }}
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: golangci/golangci-lint-action@v5
         with:
           version: latest
