@@ -356,6 +356,7 @@ func TestParseHexRejectsEmpty(t *testing.T) {
 // countingUpstream serves healthy EVM health checks, counting them; failing
 // makes every request answer 500.
 func countingUpstream(t *testing.T) (url string, requests *atomic.Int32, failing *atomic.Bool) {
+	t.Helper()
 	requests, failing = new(atomic.Int32), new(atomic.Bool)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
@@ -370,6 +371,7 @@ func countingUpstream(t *testing.T) (url string, requests *atomic.Int32, failing
 }
 
 func newCountingChecker(t *testing.T, url string) *HealthChecker {
+	t.Helper()
 	hc := NewHealthChecker(HealthCheckerConfig{Logger: quietLogger, URL: url, Name: "p", Path: t.Name(), Timeout: time.Second})
 	t.Cleanup(hc.Stop)
 	return hc
@@ -592,6 +594,7 @@ func TestTronCheckFetchesHeaderOnly(t *testing.T) {
 // solanaPubSub serves a Solana WebSocket endpoint as real ones do:
 // subscriptions only, "Method not found" for anything else.
 func solanaPubSub(t *testing.T, slot uint64, other *atomic.Int32) string {
+	t.Helper()
 	upgrader := websocket.Upgrader{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := upgrader.Upgrade(w, r, nil)

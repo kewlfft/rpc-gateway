@@ -13,7 +13,7 @@ import (
 )
 
 func TestProviderRandomization(t *testing.T) {
-	config := RPCGatewayConfig{
+	config := Config{
 		Port: "3000",
 		Proxies: []ProxyConfig{
 			{
@@ -55,7 +55,7 @@ func TestProviderRandomization(t *testing.T) {
 }
 
 func TestSetRandomizeProvidersShufflesOnlyOnce(t *testing.T) {
-	config := RPCGatewayConfig{
+	config := Config{
 		Port:               "3000",
 		RandomizeProviders: true, // already shuffled by the constructor
 		Proxies: []ProxyConfig{{
@@ -120,8 +120,8 @@ proxies:
 }
 
 func TestConfigValidation(t *testing.T) {
-	valid := func() RPCGatewayConfig {
-		return RPCGatewayConfig{
+	valid := func() Config {
+		return Config{
 			Port: "3000",
 			Proxies: []ProxyConfig{{
 				Path:         "validation",
@@ -137,19 +137,19 @@ func TestConfigValidation(t *testing.T) {
 	require.NoError(t, valid().validate())
 
 	for name, tc := range map[string]struct {
-		mutate func(*RPCGatewayConfig)
+		mutate func(*Config)
 		want   string
 	}{
-		"no port":          {func(c *RPCGatewayConfig) { c.Port = "" }, "port"},
-		"no path":          {func(c *RPCGatewayConfig) { c.Proxies[0].Path = "" }, "path"},
-		"duplicate path":   {func(c *RPCGatewayConfig) { c.Proxies = append(c.Proxies, c.Proxies[0]) }, "duplicate path"},
-		"no timeout":       {func(c *RPCGatewayConfig) { c.Proxies[0].Timeout = "" }, "timeout"},
-		"zero timeout":     {func(c *RPCGatewayConfig) { c.Proxies[0].Timeout = "0s" }, "timeout"},
-		"no interval":      {func(c *RPCGatewayConfig) { c.Proxies[0].HealthChecks.Interval = 0 }, "interval"},
-		"no targets":       {func(c *RPCGatewayConfig) { c.Proxies[0].Targets = nil }, "no targets"},
-		"unnamed target":   {func(c *RPCGatewayConfig) { c.Proxies[0].Targets[0].Name = "" }, "without a name"},
-		"duplicate target": {func(c *RPCGatewayConfig) { c.Proxies[0].Targets[1].Name = "a" }, "duplicate target"},
-		"target sans URL":  {func(c *RPCGatewayConfig) { c.Proxies[0].Targets[0].Connection.HTTP.URL = "" }, "no URL"},
+		"no port":          {func(c *Config) { c.Port = "" }, "port"},
+		"no path":          {func(c *Config) { c.Proxies[0].Path = "" }, "path"},
+		"duplicate path":   {func(c *Config) { c.Proxies = append(c.Proxies, c.Proxies[0]) }, "duplicate path"},
+		"no timeout":       {func(c *Config) { c.Proxies[0].Timeout = "" }, "timeout"},
+		"zero timeout":     {func(c *Config) { c.Proxies[0].Timeout = "0s" }, "timeout"},
+		"no interval":      {func(c *Config) { c.Proxies[0].HealthChecks.Interval = 0 }, "interval"},
+		"no targets":       {func(c *Config) { c.Proxies[0].Targets = nil }, "no targets"},
+		"unnamed target":   {func(c *Config) { c.Proxies[0].Targets[0].Name = "" }, "without a name"},
+		"duplicate target": {func(c *Config) { c.Proxies[0].Targets[1].Name = "a" }, "duplicate target"},
+		"target sans URL":  {func(c *Config) { c.Proxies[0].Targets[0].Connection.HTTP.URL = "" }, "no URL"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			c := valid()

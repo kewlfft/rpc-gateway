@@ -52,7 +52,7 @@ jobs:
         with:
           go-version: ${{ env.GOLANGVERSION }}
       - uses: actions/checkout@v7
-      - uses: golangci/golangci-lint-action@v5
+      - uses: golangci/golangci-lint-action@v9
         with:
           version: latest
           args: --verbose --config .golangci.yml

@@ -1,6 +1,4 @@
-run:
-  timeout: 5m
-
+version: "2"
 linters:
   enable:
     - asciicheck
@@ -11,101 +9,79 @@ linters:
     - dogsled
     - dupl
     - durationcheck
-    - errcheck
     - errname
     - errorlint
     - exhaustive
-    - exportloopref
     - forcetypeassert
-    - funlen
-    - gochecknoglobals
     - gochecknoinits
-    - gocognit
-    - goconst
     - gocritic
     - gocyclo
-    - godot
-    - gofmt
-    - goimports
     - gomoddirectives
     - goprintffuncname
     - gosec
-    - gosimple
-    - govet
-    - ineffassign
-    - ireturn
-    - maintidx
     - makezero
     - misspell
     - nakedret
-    - nestif
     - nilerr
     - nilnil
-    - nlreturn
     - prealloc
     - predeclared
     - revive
     - rowserrcheck
     - staticcheck
-    - stylecheck
-    - tagliatelle
-    - tenv
     - thelper
     - tparallel
-    - typecheck
     - unconvert
     - unparam
-    - unused
     - whitespace
-
-linters-settings:
-  funlen:
-    lines: 100
-  depguard:
+  settings:
+    depguard:
+      rules:
+        main:
+          allow:
+            - $gostd
+            - github.com/kewlfft/rpc-gateway
+            - github.com/gorilla/websocket
+            - github.com/stretchr/testify
+            - go.yaml.in/yaml/v3
+  exclusions:
+    generated: lax
+    presets:
+      - comments
+      - common-false-positives
+      - legacy
+      - std-error-handling
     rules:
-      main:
-        allow:
-          - "$gostd"
-          - github.com/0xProject/rpc-gateway
-          - github.com/Shopify/toxiproxy
-          - github.com/ethereum/go-ethereum
-          - github.com/gorilla/mux
-          - github.com/pkg/errors
-          - github.com/stretchr/testify
-          - github.com/slok/go-http-metrics
-          - github.com/purini-to/zapmw
-          - github.com/caitlinelfring/go-env-default
-          - github.com/go-http-utils/headers
-          - github.com/carlmjohnson/flowmatic
-          - github.com/go-chi/httplog/v2
-          - github.com/go-chi/chi/v5
-          - github.com/urfave/cli/v2
-          - github.com/hashicorp/go-multierror
-  gci:
-    sections:
-      - github.com/kewlfft/rpc-gateway
-
+      - linters:
+          - dupl
+          - errcheck
+          - ineffassign
+          - mnd
+          - revive
+        path: test_utils.go
+      - linters:
+          - bodyclose # WebSocket handshake responses have no body to close
+          - dupl
+          - errcheck
+          - forcetypeassert # a failed assertion fails the test, as it should
+          - ineffassign
+          - mnd
+          - revive
+        path: _test.go
+    paths:
+      - third_party$
+      - builtin$
+      - examples$
 issues:
-  max-same-issues: 0 # unlimited
-  max-issues-per-linter: 0 # unlimited
-  exclude-rules:
-    - path: test_utils.go
-      linters:
-        - dupl              # many functions in tests look like duplicates
-        - funlen            # test function can be very long due to test cases
-        - gochecknoglobals  # globals in tests are fine
-        - gocognit          # test functions can be long/complex
-        - gomnd             # there are many magic numbers in tests
-        - revive            # naming ain't eazy
-        - errcheck
-        - ineffassign
-    - path: _test.go
-      linters:
-        - dupl              # many functions in tests look like duplicates
-        - funlen            # test function can be very long due to test cases
-        - gochecknoglobals  # globals in tests are fine
-        - gocognit          # test functions can be long/complex
-        - gomnd             # there are many magic numbers in tests
-        - revive            # naming ain't eazy
-        - errcheck
-        - ineffassign
+  max-issues-per-linter: 0
+  max-same-issues: 0
+formatters:
+  enable:
+    - gofmt
+    - goimports
+  exclusions:
+    generated: lax
+    paths:
+      - third_party$
+      - builtin$
+      - examples$

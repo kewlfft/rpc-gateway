@@ -203,6 +203,7 @@ func dialWS(ctx context.Context, url string, timeout time.Duration) (*websocket.
 	status := 0
 	if resp != nil {
 		status = resp.StatusCode
+		_ = resp.Body.Close()
 	}
 	if err != nil {
 		return nil, status, err
@@ -411,7 +412,7 @@ func probeOne(item urlItem, timeout time.Duration, client *http.Client) result {
 	return r
 }
 
-func collectURLs(cfg rpcgateway.RPCGatewayConfig) []urlItem {
+func collectURLs(cfg rpcgateway.Config) []urlItem {
 	var out []urlItem
 	for _, p := range cfg.Proxies {
 		ct := cmp.Or(p.ChainType, "evm")
@@ -453,7 +454,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
 	}
-	var cfg rpcgateway.RPCGatewayConfig
+	var cfg rpcgateway.Config
 	// Strict, as the gateway reads it: unknown keys are errors
 	dec := yaml.NewDecoder(bytes.NewReader(raw))
 	dec.KnownFields(true)

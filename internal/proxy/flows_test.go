@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -166,6 +167,7 @@ func TestErrorResponseKeepsIDWithCharsetContentType(t *testing.T) {
 // wsUpstream starts an echo WebSocket server counting accepted connections.
 // If silent, it accepts but never reads, so it never answers pings.
 func wsUpstream(t *testing.T, silent bool) (*httptest.Server, *atomic.Int32) {
+	t.Helper()
 	var conns atomic.Int32
 	upgrader := websocket.Upgrader{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -194,21 +196,22 @@ func wsUpstream(t *testing.T, silent bool) (*httptest.Server, *atomic.Int32) {
 
 // wsGateway serves a Proxy with one WebSocket target; an optional ping interval
 // overrides the default for that proxy only.
-func wsGateway(t testing.TB, upstreamURL string, ping ...time.Duration) *httptest.Server {
+func wsGateway(tb testing.TB, upstreamURL string, ping ...time.Duration) *httptest.Server {
+	tb.Helper()
 	config := createConfig()
-	config.Path = t.Name()
+	config.Path = tb.Name()
 	config.Timeout = 200 * time.Millisecond
 	config.Logger = quietLogger
 	config.Targets = []NodeProviderConfig{{Name: "p", Connection: ConnectionConfig{
 		WebSocket: WebSocketConnection{URL: "ws" + strings.TrimPrefix(upstreamURL, "http")},
 	}}}
 	p, err := NewProxy(config)
-	require.NoError(t, err)
+	require.NoError(tb, err)
 	if len(ping) > 0 {
 		p.targets[0].GetWebSocketProxy().pingInterval = ping[0]
 	}
 	gw := httptest.NewServer(p)
-	t.Cleanup(gw.Close)
+	tb.Cleanup(gw.Close)
 	return gw
 }
 
@@ -274,12 +277,7 @@ func TestWebSocketDropsSilentPeerAndLeaksNoGoroutines(t *testing.T) {
 }
 
 func errorsAsTimeout(err error, target *net.Error) bool {
-	ne, ok := err.(net.Error)
-	if ok {
-		*target = ne
-		return ne.Timeout()
-	}
-	return false
+	return errors.As(err, target) && (*target).Timeout()
 }
 
 func TestRequestBodySizeLimit(t *testing.T) {
@@ -325,6 +323,7 @@ func TestRequestBodySizeLimit(t *testing.T) {
 // streamingUpstream sends response headers after headerDelay, then `chunks`
 // chunks separated by gap, flushing each one.
 func streamingUpstream(t *testing.T, headerDelay, gap time.Duration, chunks int) *httptest.Server {
+	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
 		time.Sleep(headerDelay)
@@ -435,7 +434,7 @@ func TestClientWriteErrorIsNotBlamedOnProvider(t *testing.T) {
 	for _, err := range []error{syscall.ECONNRESET, os.ErrDeadlineExceeded} {
 		p := newTimeoutProxy(t, time.Second, streamingUpstream(t, 0, 0, 3).URL)
 		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{}`))
-		w := &failingWriter{discardWriter: discardWriter{h: make(http.Header)}, err: err}
+		w := &failingWriter{h: make(http.Header), err: err}
 		assert.NotPanics(t, func() { p.ServeHTTP(w, req) })
 		assert.False(t, p.hcm.GetHealthChecker("p0", "http").IsTainted(), err.Error())
 	}
@@ -457,7 +456,7 @@ func TestSlowClientIsNotBlamedOnProvider(t *testing.T) {
 	// Provider is fast; the client takes 2x the timeout to accept each write
 	p := newTimeoutProxy(t, timeout, streamingUpstream(t, 0, 0, 3).URL)
 	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{}`))
-	w := &slowWriter{discardWriter: discardWriter{h: make(http.Header)}, delay: 2 * timeout}
+	w := &slowWriter{h: make(http.Header), delay: 2 * timeout}
 	p.ServeHTTP(w, req)
 	assert.False(t, p.hcm.GetHealthChecker("p0", "http").IsTainted())
 }
@@ -497,6 +496,7 @@ type rateLimitedUpstream struct {
 }
 
 func newRateLimitedUpstream(t *testing.T, retryAfter string) *rateLimitedUpstream {
+	t.Helper()
 	u := &rateLimitedUpstream{retryAfter: retryAfter}
 	u.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)

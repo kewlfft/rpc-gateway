@@ -54,14 +54,15 @@ func main() {
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 
 	if err := service.Start(ctx); err != nil {
+		stop()
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}
 
 	<-ctx.Done()
-	slog.Info("received shutdown signal")
+	stop() // a second signal ends the process at once
+	slog.Info("received shutdown signal", "cause", context.Cause(ctx))
 	service.Stop()
 }

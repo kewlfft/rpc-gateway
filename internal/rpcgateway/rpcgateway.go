@@ -27,7 +27,7 @@ const (
 )
 
 type RPCGateway struct {
-	config  RPCGatewayConfig
+	config  Config
 	proxies map[string]*proxy.Proxy
 	server  *http.Server
 }
@@ -83,7 +83,7 @@ func (r *RPCGateway) Stop() {
 // validate rejects configs that would misbehave silently: a missing interval
 // makes health checks run back to back, a zero timeout fails every request,
 // and duplicate paths or provider names shadow each other.
-func (c RPCGatewayConfig) validate() error {
+func (c Config) validate() error {
 	if c.Port == "" {
 		return errors.New("invalid config: port is required")
 	}
@@ -121,7 +121,7 @@ func (c RPCGatewayConfig) validate() error {
 	return nil
 }
 
-func NewRPCGateway(config RPCGatewayConfig) (*RPCGateway, error) {
+func NewRPCGateway(config Config) (*RPCGateway, error) {
 	// Set log level based on LOG_LEVEL environment variable
 	logLevelStr := strings.ToLower(os.Getenv("LOG_LEVEL"))
 	logLevelMap := map[string]slog.Level{
@@ -144,7 +144,7 @@ func NewRPCGateway(config RPCGatewayConfig) (*RPCGateway, error) {
 	logger := slog.New(
 		slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{
 			Level: logLevel,
-			ReplaceAttr: func(groups []string, a slog.Attr) slog.Attr {
+			ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
 				// Convert time to UTC
 				if a.Key == slog.TimeKey {
 					return slog.Attr{
@@ -249,7 +249,7 @@ func NewRPCGatewayFromConfigFile(s string) (*RPCGateway, error) {
 
 	// Strict decoding: unknown keys (typos, removed options such as "metrics")
 	// are errors instead of being silently ignored
-	var config RPCGatewayConfig
+	var config Config
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	dec.KnownFields(true)
 	if err := dec.Decode(&config); err != nil && !errors.Is(err, io.EOF) {

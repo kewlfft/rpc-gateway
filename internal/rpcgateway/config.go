@@ -4,8 +4,8 @@ import (
 	"github.com/kewlfft/rpc-gateway/internal/proxy"
 )
 
-// RPCGatewayConfig defines the top-level configuration for the RPC gateway
-type RPCGatewayConfig struct {
+// Config defines the top-level configuration for the RPC gateway
+type Config struct {
 	// Port to listen on for RPC requests
 	Port string `yaml:"port"`
 	// If true, providers will be randomized at startup

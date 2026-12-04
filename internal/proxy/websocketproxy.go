@@ -25,7 +25,7 @@ type upstreamCloseInfo struct {
 var upgrader = websocket.Upgrader{
 	ReadBufferSize:  bufferSize,
 	WriteBufferSize: bufferSize,
-	CheckOrigin:     func(r *http.Request) bool { return true },
+	CheckOrigin:     func(*http.Request) bool { return true },
 }
 
 // WebSocketProxy pipes a client WebSocket to a dedicated upstream connection.
@@ -123,8 +123,8 @@ func (p *WebSocketProxy) serve(w http.ResponseWriter, r *http.Request, targetCon
 			if err != nil {
 				// A close frame from upstream is a graceful close to forward to the client
 				// (IsCloseError with no codes always returns false, so check the type)
-				var closeErr *websocket.CloseError
-				fail("read", err, direction == "target->client" && errors.As(err, &closeErr))
+				_, isClose := errors.AsType[*websocket.CloseError](err)
+				fail("read", err, direction == "target->client" && isClose)
 				return
 			}
 			writer, err := dst.NextWriter(mt)
@@ -207,6 +207,7 @@ func (p *WebSocketProxy) createNewConnection() *websocket.Conn {
 		status := 0
 		if resp != nil {
 			status = resp.StatusCode
+			_ = resp.Body.Close()
 		}
 		p.logger.Error("failed to create new connection", "error", err, "status", status)
 		return nil

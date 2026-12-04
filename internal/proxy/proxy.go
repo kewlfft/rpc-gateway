@@ -33,7 +33,7 @@ type Proxy struct {
 
 // RandomizeProviders randomizes the order of providers
 func (p *Proxy) RandomizeProviders() {
-	rand.Shuffle(len(p.targets), func(i, j int) {
+	rand.Shuffle(len(p.targets), func(i, j int) { //nolint:gosec // provider order, not a secret
 		p.targets[i], p.targets[j] = p.targets[j], p.targets[i]
 	})
 }
@@ -56,9 +56,7 @@ func NewProxy(config Config) (*Proxy, error) {
 		chainType: config.ChainType,
 		transport: client.Transport,
 	}
-	proxy.healthyPool.New = func() any {
-		return make([]*NodeProvider, 0, len(config.Targets))
-	}
+	proxy.healthyPool.New = func() any { return new(make([]*NodeProvider, 0, len(config.Targets))) }
 
 	// Create providers for each target with pre-allocated capacity
 	proxy.targets = make([]*NodeProvider, 0, len(config.Targets))
@@ -191,7 +189,7 @@ func (p *Proxy) copyResponse(w http.ResponseWriter, resp *http.Response) error {
 	// Stream the response body directly. The body wrapper hides WriterTo, so give
 	// io.CopyBuffer a pooled buffer for writers without ReadFrom (http.response has
 	// ReadFrom and streams through its own bufio buffer instead).
-	buf := copyBufPool.Get().(*[]byte)
+	buf := copyBufPool.Get().(*[]byte) //nolint:forcetypeassert // the pool only holds *[]byte
 	defer copyBufPool.Put(buf)
 	_, err := io.CopyBuffer(w, resp.Body, *buf)
 	return err
@@ -274,7 +272,7 @@ func (p *Proxy) logSuccessfulRequest(r *http.Request, name string, status int, s
 // either waiting for response headers or within a single body read.
 var errUpstreamTimeout = errors.New("upstream timeout")
 
-var copyBufPool = sync.Pool{New: func() any { b := make([]byte, 32<<10); return &b }}
+var copyBufPool = sync.Pool{New: func() any { return new(make([]byte, 32<<10)) }}
 
 // stallTimeoutReader arms the timer for the duration of each Read only, so time
 // spent writing to a slow client is never counted against the provider.
@@ -323,7 +321,8 @@ func (p *Proxy) forwardRequest(w http.ResponseWriter, r *http.Request, rs *reque
 	defer timer.Stop()
 
 	// Create request with proper URL using the new context
-	req, err := http.NewRequestWithContext(ctx, r.Method, urlPath, bytes.NewReader(body))
+	// urlPath is a configured provider's URL (plus, on Tron, the client's path)
+	req, err := http.NewRequestWithContext(ctx, r.Method, urlPath, bytes.NewReader(body)) //nolint:gosec // see above
 	if err != nil {
 		p.logger.Error("Failed to create request",
 			"error", err,
@@ -362,8 +361,8 @@ func (p *Proxy) forwardRequest(w http.ResponseWriter, r *http.Request, rs *reque
 	if err != nil {
 		// Our timer, or the transport's ResponseHeaderTimeout (same duration),
 		// whichever fired first
-		var netErr net.Error
-		timedOut := errors.Is(context.Cause(ctx), errUpstreamTimeout) || (errors.As(err, &netErr) && netErr.Timeout())
+		netErr, isNetErr := errors.AsType[net.Error](err)
+		timedOut := errors.Is(context.Cause(ctx), errUpstreamTimeout) || (isNetErr && netErr.Timeout())
 		if timedOut {
 			p.logger.Warn("No response headers within timeout",
 				"error", err,
@@ -454,7 +453,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !isWebSocket {
 		var err error
 		bodyBytes, err = readBody(w, r)
-		if errors.As(err, new(*http.MaxBytesError)) {
+		if _, tooLarge := errors.AsType[*http.MaxBytesError](err); tooLarge {
 			rpcerrors.WriteJSONRPCError(w, r, fmt.Sprintf("Request body exceeds %d bytes", MaxRequestBodySize), http.StatusRequestEntityTooLarge, nil)
 			return
 		}
@@ -473,7 +472,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	healthyProviders := p.getHealthyProviders(connType)
+	pooled := p.getHealthyProviders(connType)
+	defer p.healthyPool.Put(pooled)
+	healthyProviders := *pooled
 	if len(healthyProviders) == 0 {
 		// Last resort: every endpoint tainted at once more likely means a
 		// problem on our side (network, DNS) than all providers failing, so
@@ -483,8 +484,6 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			p.logger.Debug("no healthy providers, trying tainted ones", "path", p.hcm.path, "count", len(healthyProviders))
 		}
 	}
-	defer p.releaseHealthyProviders(healthyProviders)
-
 	if len(healthyProviders) == 0 {
 		providerDetails := p.collectProviderDetails(connType)
 		rpcerrors.WriteJSONRPCError(w, r, fmt.Sprintf("No healthy providers available for chain %s", p.hcm.path), http.StatusServiceUnavailable, bodyBytes, providerDetails...)
@@ -594,13 +593,15 @@ func (p *Proxy) GetTargets() []*NodeProvider {
 }
 
 // getHealthyProviders returns only healthy providers for the given connection type.
-// The returned slice is pooled; call releaseHealthyProviders when done.
-func (p *Proxy) getHealthyProviders(connType string) []*NodeProvider {
-	healthy := p.healthyPool.Get().([]*NodeProvider)
-	healthy = healthy[:0]
+// The slice is pooled (by pointer, so pooling it doesn't allocate): put it back
+// in healthyPool when done. Its capacity holds every provider, so appending to
+// it never moves it.
+func (p *Proxy) getHealthyProviders(connType string) *[]*NodeProvider {
+	healthy := p.healthyPool.Get().(*[]*NodeProvider) //nolint:forcetypeassert // the pool only holds this type
+	*healthy = (*healthy)[:0]
 	for _, target := range p.targets {
 		if target.IsHealthy(connType) {
-			healthy = append(healthy, target)
+			*healthy = append(*healthy, target)
 		}
 	}
 	return healthy
@@ -615,10 +616,6 @@ func (p *Proxy) appendLastResortProviders(dst []*NodeProvider, connType string) 
 		}
 	}
 	return dst
-}
-
-func (p *Proxy) releaseHealthyProviders(healthy []*NodeProvider) {
-	p.healthyPool.Put(healthy)
 }
 
 // collectProviderDetails collects diagnostic information about all providers

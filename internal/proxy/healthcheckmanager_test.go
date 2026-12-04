@@ -16,15 +16,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// newLagManager builds a manager of HTTP-only providers that are never started:
+// newLagManager builds a manager of HTTP-only providers (block threshold 2) that are never started:
 // tests set block samples and run the lag gate themselves, with explicit times.
-func newLagManager(t *testing.T, threshold uint64, names ...string) *HealthCheckManager {
+func newLagManager(t *testing.T, names ...string) *HealthCheckManager {
 	t.Helper()
 	config := createConfig()
 	config.Path = t.Name()
 	config.Logger = quietLogger
 	config.Timeout = time.Second
-	config.HealthChecks.BlockDiffThreshold = threshold
+	config.HealthChecks.BlockDiffThreshold = 2
 	config.Targets = nil
 	for _, n := range names {
 		config.Targets = append(config.Targets, httpTarget(n, "http://"+n))
@@ -64,7 +64,7 @@ func TestBlockLagThreshold(t *testing.T) {
 		taint bool
 	}{{0, false}, {2, false}, {3, true}, {50, true}} {
 		t.Run(fmt.Sprint("lag=", tc.lag), func(t *testing.T) {
-			hcm := newLagManager(t, 2, "lead", "lag")
+			hcm := newLagManager(t, "lead", "lag")
 			report(hcm, "lead", 1000, t0)
 			report(hcm, "lag", 1000-tc.lag, t0.Add(ms(10))) // answers last: no allowance
 			assert.Equal(t, tc.taint, tainted(hcm, "lag"))
@@ -76,7 +76,7 @@ func TestBlockLagThreshold(t *testing.T) {
 // A lagging provider that answers before the leader used to be compared only
 // with the previous cycle's (lower) blocks and always passed.
 func TestBlockLagCatchesLaggerThatAnswersFirst(t *testing.T) {
-	hcm := newLagManager(t, 2, "lead", "lag")
+	hcm := newLagManager(t, "lead", "lag")
 	primeRate(hcm, 995, "lead", "lag") // Ethereum pace: 5 blocks/min
 
 	report(hcm, "lag", 995, t0.Add(ms(50))) // fast but 5 behind
@@ -90,7 +90,7 @@ func TestBlockLagCatchesLaggerThatAnswersFirst(t *testing.T) {
 // On fast chains the blocks produced between two answers of one cycle are
 // allowed for, so answering first is not mistaken for lag.
 func TestBlockLagAllowsForAnswerTimeOnFastChains(t *testing.T) {
-	hcm := newLagManager(t, 2, "fast", "slow", "behind")
+	hcm := newLagManager(t, "fast", "slow", "behind")
 	primeRate(hcm, 1000-240, "fast", "slow", "behind") // 4 blocks/s (Arbitrum)
 
 	report(hcm, "fast", 1000, t0.Add(ms(100)))
@@ -105,7 +105,7 @@ func TestBlockLagAllowsForAnswerTimeOnFastChains(t *testing.T) {
 // Before a block rate is known, an earlier answer can't be told from lag, so
 // only answers at least as recent as the top block are judged.
 func TestBlockLagFirstCycleJudgesOnlyLaterAnswers(t *testing.T) {
-	hcm := newLagManager(t, 2, "early", "lead", "peer", "late")
+	hcm := newLagManager(t, "early", "lead", "peer", "late")
 	report(hcm, "early", 990, t0)
 	report(hcm, "lead", 1000, t0.Add(ms(100)))
 	report(hcm, "peer", 999, t0.Add(ms(150))) // confirms the leader
@@ -118,7 +118,7 @@ func TestBlockLagFirstCycleJudgesOnlyLaterAnswers(t *testing.T) {
 // bogus block: with nobody confirming it, it is not the reference, so it
 // can't taint the rest of the path. It isn't tainted either.
 func TestBlockLagIgnoresUnconfirmedLeader(t *testing.T) {
-	hcm := newLagManager(t, 2, "a", "b", "bogus", "behind")
+	hcm := newLagManager(t, "a", "b", "bogus", "behind")
 	report(hcm, "bogus", 5000, t0)
 	report(hcm, "a", 1000, t0.Add(ms(10)))
 	report(hcm, "b", 999, t0.Add(ms(20)))
@@ -132,7 +132,7 @@ func TestBlockLagIgnoresUnconfirmedLeader(t *testing.T) {
 // A leader within the threshold of another provider is confirmed and stays
 // the reference: being a block ahead is normal and preferred.
 func TestBlockLagConfirmedLeaderIsTheReference(t *testing.T) {
-	hcm := newLagManager(t, 2, "lead", "near", "lag")
+	hcm := newLagManager(t, "lead", "near", "lag")
 	report(hcm, "lead", 1001, t0)
 	report(hcm, "near", 999, t0.Add(ms(10))) // 2 behind: confirms
 	report(hcm, "lag", 998, t0.Add(ms(20)))  // 3 behind the leader, 1 behind near
@@ -166,7 +166,7 @@ func TestBlockLagLeaderNotConfirmedByItsOwnEndpoints(t *testing.T) {
 // Samples from earlier cycles (or of endpoints that skip checks while
 // tainted) are not judged against the current top block, nor raise it.
 func TestBlockLagIgnoresStaleSamples(t *testing.T) {
-	hcm := newLagManager(t, 2, "a", "b", "high", "low")
+	hcm := newLagManager(t, "a", "b", "high", "low")
 	primeRate(hcm, 900, "a", "b")
 	report(hcm, "high", 2000, t0.Add(-30*time.Second)) // bogus high, earlier cycle
 	report(hcm, "low", 950, t0.Add(-20*time.Second))   // behind, earlier cycle
@@ -210,6 +210,7 @@ type evmUpstream struct {
 }
 
 func newEVMUpstream(t *testing.T, block, chainID uint64) *evmUpstream {
+	t.Helper()
 	u := &evmUpstream{}
 	u.block.Store(block)
 	u.chainID.Store(chainID)
@@ -597,7 +598,7 @@ func TestLaggingEndpointStaysOutOnRecheck(t *testing.T) {
 func TestUnconfirmedLeaderIsLoggedOnce(t *testing.T) {
 	var logs bytes.Buffer
 	warnings := func() int { return strings.Count(logs.String(), "not used as the reference") }
-	hcm := newLagManager(t, 2, "a", "b", "bogus")
+	hcm := newLagManager(t, "a", "b", "bogus")
 	hcm.logger = slog.New(slog.NewTextHandler(&logs, nil))
 
 	for cycle := range 3 { // in step: nothing to report

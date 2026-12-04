@@ -8,7 +8,6 @@ import (
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -62,8 +61,7 @@ func (h *HealthChecker) makeJSONRPCCall[P any](ctx context.Context, method strin
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		io.Copy(io.Discard, resp.Body)
-		return nil, statusError(resp)
+		return nil, statusError(resp) // Close drains the body (Go 1.27), keeping the connection
 	}
 
 	var out JSONRPCResponse
@@ -285,7 +283,7 @@ func (h *HealthChecker) setNetwork(n string) {
 // Solana's WebSocket endpoint serves subscriptions only (no getGenesisHash):
 // for the network vote it takes its provider's HTTP endpoint's fingerprint.
 func (h *HealthChecker) fingerprints() bool {
-	return !(h.config.ChainType == "solana" && h.config.ConnectionType == "websocket")
+	return h.config.ChainType != "solana" || h.config.ConnectionType != "websocket"
 }
 
 // wsCallString sends one JSON-RPC request without params on conn and returns
@@ -390,6 +388,9 @@ func (h *HealthChecker) checkBlockNumber(ctx context.Context, withNetwork bool) 
 		}
 
 		conn, resp, err := dialer.DialContext(ctx, h.config.URL, nil)
+		if resp != nil {
+			_ = resp.Body.Close() // handshake response: nothing to read
+		}
 		if err != nil {
 			// The status says why a handshake failed (e.g. 403 IP blocked, 429 rate limited)
 			if resp != nil {
@@ -407,7 +408,7 @@ func (h *HealthChecker) checkBlockNumber(ctx context.Context, withNetwork bool) 
 		if !ok {
 			deadline = time.Now().Add(h.config.Timeout)
 		}
-		conn.SetReadDeadline(deadline)
+		_ = conn.SetReadDeadline(deadline)
 
 		if h.config.ChainType == "solana" {
 			sample.block, err = h.checkSolanaSlotViaWebSocket(conn)
