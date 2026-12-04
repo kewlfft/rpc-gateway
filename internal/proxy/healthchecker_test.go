@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -78,90 +79,99 @@ func TestBasicHealthchecker(t *testing.T) {
 }
 
 func TestHealthCheckerTaint(t *testing.T) {
-	// Create a mock server
-	server := httptest.NewServer(http.HandlerFunc(mockEVMHealthRPC))
-	defer server.Close()
+	bubble(t, func(t *testing.T) {
+		// Create a mock server
+		server := fakeServer(t, http.HandlerFunc(mockEVMHealthRPC))
+		defer server.Close()
 
-	// Create a health checker with short intervals for testing
-	config := HealthCheckerConfig{
-		URL:      server.URL,
-		Name:     "test",
-		Path:     "test",
-		Interval: time.Millisecond * 100,
-		Timeout:  time.Millisecond * 50,
-		Logger:   slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug})),
-	}
+		// Create a health checker with short intervals for testing
+		config := HealthCheckerConfig{
+			URL:      server.URL,
+			Name:     "test",
+			Path:     t.Name(),
+			Interval: time.Millisecond * 100,
+			Timeout:  time.Millisecond * 50,
+			Logger:   slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug})),
+		}
 
-	checker := NewHealthChecker(config)
+		checker := NewHealthChecker(config)
+		t.Cleanup(func() { // a bubble ends only once its timers and connections are gone
+			checker.Stop()
+			checker.httpClient.CloseIdleConnections()
+		})
 
-	// Start the health checker
-	go checker.Start(t.Context())
+		// Start the health checker
+		ctx, cancel := context.WithCancel(t.Context())
+		defer synctest.Wait() // let a check in flight finish: the clock stops with the test
+		defer cancel()
+		go checker.Start(ctx)
 
-	t.Logf("Test started at %v", time.Now())
+		t.Logf("Test started at %v", time.Now())
 
-	// Test initial state
-	assert.False(t, checker.IsTainted(), "should not be tainted initially")
+		// Test initial state
+		assert.False(t, checker.IsTainted(), "should not be tainted initially")
 
-	// Taint the checker with a short wait time
-	waitTime := time.Millisecond * 200
-	t.Logf("Applying first taint at %v with wait time %v", time.Now(), waitTime)
-	checker.Taint(TaintConfig{
-		InitialWaitTime:   waitTime,
-		MaxWaitTime:       time.Second,
-		ResetWaitDuration: time.Second,
-		Reason:            "test taint",
+		// Taint the checker with a short wait time
+		waitTime := time.Millisecond * 200
+		t.Logf("Applying first taint at %v with wait time %v", time.Now(), waitTime)
+		checker.Taint(TaintConfig{
+			InitialWaitTime:   waitTime,
+			MaxWaitTime:       time.Second,
+			ResetWaitDuration: time.Second,
+			Reason:            "test taint",
+		})
+
+		// Verify it's tainted
+		assert.True(t, checker.IsTainted(), "should be tainted after taint call")
+
+		// Wait for taint to be removed with a buffer
+		t.Logf("Waiting for first taint removal at %v", time.Now())
+		time.Sleep(waitTime + time.Millisecond*100)
+		t.Logf("Checking taint state at %v", time.Now())
+
+		// Verify taint is removed
+		assert.False(t, checker.IsTainted(), "taint should be removed after wait time")
+
+		// Test exponential backoff
+		t.Logf("Applying second taint at %v", time.Now())
+		checker.Taint(TaintConfig{
+			InitialWaitTime:   waitTime,
+			MaxWaitTime:       time.Second,
+			ResetWaitDuration: time.Millisecond * 50, // Short reset duration to ensure we're within it
+			Reason:            "test taint",
+		})
+
+		// Verify it's tainted again
+		assert.True(t, checker.IsTainted(), "should be tainted after second taint call")
+
+		// Wait for taint to be removed
+		t.Logf("Waiting for second taint removal at %v", time.Now())
+		time.Sleep(waitTime + time.Millisecond*100)
+		t.Logf("Checking taint state at %v", time.Now())
+
+		// Verify taint is removed
+		assert.False(t, checker.IsTainted(), "taint should be removed after wait time")
+
+		// Test max wait time
+		t.Logf("Applying third taint at %v with max wait time 300ms", time.Now())
+		checker.Taint(TaintConfig{
+			InitialWaitTime:   waitTime,
+			MaxWaitTime:       time.Millisecond * 300,
+			ResetWaitDuration: time.Millisecond * 50,
+			Reason:            "test taint",
+		})
+
+		// Verify it's tainted again
+		assert.True(t, checker.IsTainted(), "should be tainted after third taint call")
+
+		// Wait for taint to be removed
+		t.Logf("Waiting for third taint removal at %v", time.Now())
+		time.Sleep(waitTime + time.Millisecond*100)
+		t.Logf("Checking final taint state at %v", time.Now())
+
+		// Verify taint is removed
+		assert.False(t, checker.IsTainted(), "taint should be removed after wait time")
 	})
-
-	// Verify it's tainted
-	assert.True(t, checker.IsTainted(), "should be tainted after taint call")
-
-	// Wait for taint to be removed with a buffer
-	t.Logf("Waiting for first taint removal at %v", time.Now())
-	time.Sleep(waitTime + time.Millisecond*100)
-	t.Logf("Checking taint state at %v", time.Now())
-
-	// Verify taint is removed
-	assert.False(t, checker.IsTainted(), "taint should be removed after wait time")
-
-	// Test exponential backoff
-	t.Logf("Applying second taint at %v", time.Now())
-	checker.Taint(TaintConfig{
-		InitialWaitTime:   waitTime,
-		MaxWaitTime:       time.Second,
-		ResetWaitDuration: time.Millisecond * 50, // Short reset duration to ensure we're within it
-		Reason:            "test taint",
-	})
-
-	// Verify it's tainted again
-	assert.True(t, checker.IsTainted(), "should be tainted after second taint call")
-
-	// Wait for taint to be removed
-	t.Logf("Waiting for second taint removal at %v", time.Now())
-	time.Sleep(waitTime + time.Millisecond*100)
-	t.Logf("Checking taint state at %v", time.Now())
-
-	// Verify taint is removed
-	assert.False(t, checker.IsTainted(), "taint should be removed after wait time")
-
-	// Test max wait time
-	t.Logf("Applying third taint at %v with max wait time 300ms", time.Now())
-	checker.Taint(TaintConfig{
-		InitialWaitTime:   waitTime,
-		MaxWaitTime:       time.Millisecond * 300,
-		ResetWaitDuration: time.Millisecond * 50,
-		Reason:            "test taint",
-	})
-
-	// Verify it's tainted again
-	assert.True(t, checker.IsTainted(), "should be tainted after third taint call")
-
-	// Wait for taint to be removed
-	t.Logf("Waiting for third taint removal at %v", time.Now())
-	time.Sleep(waitTime + time.Millisecond*100)
-	t.Logf("Checking final taint state at %v", time.Now())
-
-	// Verify taint is removed
-	assert.False(t, checker.IsTainted(), "taint should be removed after wait time")
 }
 
 func TestHealthCheckerTaintRemoval(t *testing.T) {
@@ -472,45 +482,47 @@ func TestCheckTimeSchedule(t *testing.T) {
 // answer: the old loop restarted its timer after each check, so a slower
 // endpoint fell a little further behind every cycle.
 func TestChecksStayInStepDespiteSlowEndpoint(t *testing.T) {
-	arrivals := func(delay time.Duration) (string, func() []time.Time) {
-		var mu sync.Mutex
-		var at []time.Time
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			body, _ := io.ReadAll(r.Body)
-			if strings.Contains(string(body), "eth_blockNumber") {
-				mu.Lock()
-				at = append(at, time.Now())
-				mu.Unlock()
-			}
-			time.Sleep(delay)
-			r.Body = io.NopCloser(bytes.NewReader(body))
-			mockEVMHealthRPC(w, r)
-		}))
-		t.Cleanup(srv.Close)
-		return srv.URL, func() []time.Time { mu.Lock(); defer mu.Unlock(); return slices.Clone(at) }
-	}
-	slowURL, slowAt := arrivals(60 * time.Millisecond)
-	fastURL, fastAt := arrivals(0)
+	bubble(t, func(t *testing.T) {
+		arrivals := func(delay time.Duration) (string, func() []time.Time) {
+			var mu sync.Mutex
+			var at []time.Time
+			srv := fakeServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				if strings.Contains(string(body), "eth_blockNumber") {
+					mu.Lock()
+					at = append(at, time.Now())
+					mu.Unlock()
+				}
+				time.Sleep(delay)
+				r.Body = io.NopCloser(bytes.NewReader(body))
+				mockEVMHealthRPC(w, r)
+			}))
+			t.Cleanup(srv.Close)
+			return srv.URL, func() []time.Time { mu.Lock(); defer mu.Unlock(); return slices.Clone(at) }
+		}
+		slowURL, slowAt := arrivals(60 * time.Millisecond)
+		fastURL, fastAt := arrivals(0)
 
-	config := createConfig()
-	config.Path = t.Name()
-	config.Logger = quietLogger
-	config.HealthChecks.Interval = 200 * time.Millisecond
-	config.Targets = []NodeProviderConfig{httpTarget("slow", slowURL), httpTarget("fast", fastURL)}
-	hcm, err := NewHealthCheckManager(config)
-	require.NoError(t, err)
-	ctx, cancel := context.WithCancel(t.Context())
-	hcm.Start(ctx)
-	time.Sleep(1100 * time.Millisecond) // ~6 cycles: drift would reach 6 × 60-120 ms
-	cancel()
-	hcm.Stop()
+		config := createConfig()
+		config.Path = t.Name()
+		config.Logger = quietLogger
+		config.HealthChecks.Interval = 200 * time.Millisecond
+		config.Targets = []NodeProviderConfig{httpTarget("slow", slowURL), httpTarget("fast", fastURL)}
+		hcm, err := NewHealthCheckManager(config)
+		require.NoError(t, err)
+		ctx, cancel := context.WithCancel(t.Context())
+		hcm.Start(ctx)
+		time.Sleep(1100 * time.Millisecond) // ~6 cycles: drift would reach 6 × 60-120 ms
+		cancel()
+		hcm.Stop()
 
-	slow, fast := slowAt(), fastAt()
-	n := min(len(slow), len(fast))
-	require.GreaterOrEqual(t, n, 4)
-	for k := range n {
-		assert.InDelta(t, 0, slow[k].Sub(fast[k]).Seconds(), 0.04, "cycle %d", k)
-	}
+		slow, fast := slowAt(), fastAt()
+		n := min(len(slow), len(fast))
+		require.GreaterOrEqual(t, n, 4)
+		for k := range n {
+			assert.InDelta(t, 0, slow[k].Sub(fast[k]).Seconds(), 0.04, "cycle %d", k)
+		}
+	})
 }
 
 // A health check answered with 429 gets the short, probed rate-limit taint

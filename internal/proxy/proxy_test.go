@@ -593,108 +593,109 @@ func TestAllProvidersFailingScenarios(t *testing.T) {
 	})
 
 	t.Run("all providers fail during request forwarding", func(t *testing.T) {
-		// Create servers that accept health checks but fail actual requests
-		server1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			body, _ := io.ReadAll(r.Body)
-			var req map[string]any
-			jsonv2.Unmarshal(body, &req)
+		bubble(t, func(t *testing.T) {
+			// Create servers that accept health checks but fail actual requests
+			server1 := fakeServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				var req map[string]any
+				jsonv2.Unmarshal(body, &req)
 
-			// Handle health check requests successfully
-			if method, ok := req["method"].(string); ok {
-				switch method {
-				case "eth_blockNumber", "eth_chainId":
-					w.Header().Set("Content-Type", "application/json")
-					w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":"0x1234"}`))
-					return
-				case "eth_call":
-					w.Header().Set("Content-Type", "application/json")
-					w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":"0x5f78c33274e43fa9de5659265c1d917e25c03722dcb0b8d27db8d5feaa813953"}`))
-					return
+				// Handle health check requests successfully
+				if method, ok := req["method"].(string); ok {
+					switch method {
+					case "eth_blockNumber", "eth_chainId":
+						w.Header().Set("Content-Type", "application/json")
+						w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":"0x1234"}`))
+						return
+					case "eth_call":
+						w.Header().Set("Content-Type", "application/json")
+						w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":"0x5f78c33274e43fa9de5659265c1d917e25c03722dcb0b8d27db8d5feaa813953"}`))
+						return
+					}
 				}
+
+				// Fail actual requests
+				http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+			}))
+			defer server1.Close()
+
+			server2 := fakeServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				var req map[string]any
+				jsonv2.Unmarshal(body, &req)
+
+				// Handle health check requests successfully
+				if method, ok := req["method"].(string); ok {
+					switch method {
+					case "eth_blockNumber", "eth_chainId":
+						w.Header().Set("Content-Type", "application/json")
+						w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":"0x1234"}`))
+						return
+					case "eth_call":
+						w.Header().Set("Content-Type", "application/json")
+						w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":"0x5f78c33274e43fa9de5659265c1d917e25c03722dcb0b8d27db8d5feaa813953"}`))
+						return
+					}
+				}
+
+				// Fail actual requests
+				http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+			}))
+			defer server2.Close()
+
+			config := createConfig()
+			config.Targets = []NodeProviderConfig{
+				{
+					Name: "Provider1",
+					Connection: ConnectionConfig{
+						HTTP:      HTTPConnection{URL: server1.URL, Headers: nil},
+						WebSocket: WebSocketConnection{URL: ""},
+					},
+				},
+				{
+					Name: "Provider2",
+					Connection: ConnectionConfig{
+						HTTP:      HTTPConnection{URL: server2.URL, Headers: nil},
+						WebSocket: WebSocketConnection{URL: ""},
+					},
+				},
+			}
+			config.Logger = slog.New(slog.NewTextHandler(os.Stderr, nil))
+
+			config.Path = t.Name()
+			proxy := newProxy(t, config)
+
+			// Start health check manager
+			hcm := proxy.GetHealthCheckManager()
+			hcm.Start(t.Context())
+
+			// Wait for health checks to pass (providers should be healthy)
+			time.Sleep(2 * time.Second)
+
+			// Verify providers are healthy initially
+			for _, target := range config.Targets {
+				checker := hcm.GetHealthChecker(target.Name, "http")
+				require.NotNil(t, checker, "Health checker should exist for %s", target.Name)
+				assert.False(t, checker.IsTainted(), "Provider %s should be healthy initially", target.Name)
 			}
 
-			// Fail actual requests
-			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-		}))
-		defer server1.Close()
+			// Use a method that won't match health check methods
+			req, err := http.NewRequest(http.MethodPost, "/", bytes.NewReader([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["0x123", "latest"]}`)))
+			require.NoError(t, err)
+			req.Header.Set("Content-Type", "application/json")
 
-		server2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			body, _ := io.ReadAll(r.Body)
-			var req map[string]any
-			jsonv2.Unmarshal(body, &req)
+			rr := httptest.NewRecorder()
+			proxy.ServeHTTP(rr, req)
 
-			// Handle health check requests successfully
-			if method, ok := req["method"].(string); ok {
-				switch method {
-				case "eth_blockNumber", "eth_chainId":
-					w.Header().Set("Content-Type", "application/json")
-					w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":"0x1234"}`))
-					return
-				case "eth_call":
-					w.Header().Set("Content-Type", "application/json")
-					w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":"0x5f78c33274e43fa9de5659265c1d917e25c03722dcb0b8d27db8d5feaa813953"}`))
-					return
-				}
-			}
+			// Should get 503 because all providers fail during forwarding
+			assert.Equal(t, http.StatusServiceUnavailable, rr.Code, "Expected 503 when all providers fail")
 
-			// Fail actual requests
-			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-		}))
-		defer server2.Close()
-
-		config := createConfig()
-		config.Targets = []NodeProviderConfig{
-			{
-				Name: "Provider1",
-				Connection: ConnectionConfig{
-					HTTP:      HTTPConnection{URL: server1.URL, Headers: nil},
-					WebSocket: WebSocketConnection{URL: ""},
-				},
-			},
-			{
-				Name: "Provider2",
-				Connection: ConnectionConfig{
-					HTTP:      HTTPConnection{URL: server2.URL, Headers: nil},
-					WebSocket: WebSocketConnection{URL: ""},
-				},
-			},
-		}
-		config.Logger = slog.New(slog.NewTextHandler(os.Stderr, nil))
-
-		proxy, err := NewProxy(config)
-		require.NoError(t, err)
-		require.NotNil(t, proxy)
-
-		// Start health check manager
-		hcm := proxy.GetHealthCheckManager()
-		hcm.Start(t.Context())
-
-		// Wait for health checks to pass (providers should be healthy)
-		time.Sleep(2 * time.Second)
-
-		// Verify providers are healthy initially
-		for _, target := range config.Targets {
-			checker := hcm.GetHealthChecker(target.Name, "http")
-			require.NotNil(t, checker, "Health checker should exist for %s", target.Name)
-			assert.False(t, checker.IsTainted(), "Provider %s should be healthy initially", target.Name)
-		}
-
-		// Use a method that won't match health check methods
-		req, err := http.NewRequest(http.MethodPost, "/", bytes.NewReader([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["0x123", "latest"]}`)))
-		require.NoError(t, err)
-		req.Header.Set("Content-Type", "application/json")
-
-		rr := httptest.NewRecorder()
-		proxy.ServeHTTP(rr, req)
-
-		// Should get 503 because all providers fail during forwarding
-		assert.Equal(t, http.StatusServiceUnavailable, rr.Code, "Expected 503 when all providers fail")
-
-		var response map[string]any
-		err = jsonv2.Unmarshal(rr.Body.Bytes(), &response)
-		require.NoError(t, err)
-		require.NotNil(t, response["error"], "Response should have error field")
-		assert.Contains(t, response["error"].(map[string]any)["message"].(string), "All providers failed")
+			var response map[string]any
+			err = jsonv2.Unmarshal(rr.Body.Bytes(), &response)
+			require.NoError(t, err)
+			require.NotNil(t, response["error"], "Response should have error field")
+			assert.Contains(t, response["error"].(map[string]any)["message"].(string), "All providers failed")
+		})
 	})
 
 	t.Run("mix of no checkers and tainted providers", func(t *testing.T) {

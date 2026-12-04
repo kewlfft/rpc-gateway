@@ -68,6 +68,9 @@ linters:
           - mnd
           - revive
         path: _test.go
+      - linters:
+          - thelper # the body of a test run on the fake clock is not a helper
+        source: bubble\(t, func
     paths:
       - third_party$
       - builtin$

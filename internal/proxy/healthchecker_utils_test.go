@@ -95,26 +95,29 @@ func TestPerformEthCallHealthCheckErrors(t *testing.T) {
 	t.Run("expect error when server timeouts", func(t *testing.T) {
 		t.Parallel()
 
-		server := httptest.NewServer(
-			http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if assert.Contains(t, r.Header, "Content-Type") {
-					assert.Equal(t, "application/json", r.Header.Get("Content-Type"))
-				}
-				<-time.After(time.Second * 3)
+		bubble(t, func(t *testing.T) {
+			server := fakeServer(t,
+				http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if assert.Contains(t, r.Header, "Content-Type") {
+						assert.Equal(t, "application/json", r.Header.Get("Content-Type"))
+					}
+					<-time.After(time.Second * 3)
 
-				w.WriteHeader(http.StatusServiceUnavailable)
-			}),
-		)
-		defer server.Close()
+					w.WriteHeader(http.StatusServiceUnavailable)
+				}),
+			)
+			defer server.Close()
 
-		timeout, cancel := context.WithTimeout(t.Context(), time.Second*1)
-		defer cancel()
+			timeout, cancel := context.WithTimeout(t.Context(), time.Second*1)
+			defer cancel()
 
-		client := CreateOptimizedHTTPClient("test-client-timeout", 30*time.Second)
-		err := performEthCallHealthCheck(timeout, client, server.URL, nil)
+			client := CreateOptimizedHTTPClient(t.Name(), 30*time.Second)
+			defer client.CloseIdleConnections()
+			err := performEthCallHealthCheck(timeout, client, server.URL, nil)
 
-		assert.Error(t, err)
-		assert.ErrorIs(t, err, context.DeadlineExceeded)
+			assert.Error(t, err)
+			assert.ErrorIs(t, err, context.DeadlineExceeded)
+		})
 	})
 }
 

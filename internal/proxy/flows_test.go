@@ -31,8 +31,19 @@ func newTestProxy(t *testing.T, chainType string, targets ...NodeProviderConfig)
 	config.ChainType = chainType
 	config.Logger = quietLogger
 	config.Targets = targets
+	return newProxy(t, config)
+}
+
+// newProxy builds a proxy whose taint timers and upstream connections end
+// with the test.
+func newProxy(t *testing.T, config Config) *Proxy {
+	t.Helper()
 	p, err := NewProxy(config)
 	require.NoError(t, err)
+	t.Cleanup(func() {
+		p.hcm.Stop()
+		CreateOptimizedHTTPClient(config.Path, config.Timeout).CloseIdleConnections()
+	})
 	return p
 }
 
@@ -324,7 +335,7 @@ func TestRequestBodySizeLimit(t *testing.T) {
 // chunks separated by gap, flushing each one.
 func streamingUpstream(t *testing.T, headerDelay, gap time.Duration, chunks int) *httptest.Server {
 	t.Helper()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := fakeServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
 		time.Sleep(headerDelay)
 		w.Header().Set("Content-Type", "application/json")
@@ -338,7 +349,6 @@ func streamingUpstream(t *testing.T, headerDelay, gap time.Duration, chunks int)
 			w.(http.Flusher).Flush()
 		}
 	}))
-	t.Cleanup(srv.Close)
 	return srv
 }
 
@@ -351,53 +361,57 @@ func newTimeoutProxy(t *testing.T, timeout time.Duration, urls ...string) *Proxy
 	for i, u := range urls {
 		config.Targets = append(config.Targets, httpTarget(fmt.Sprintf("p%d", i), u))
 	}
-	p, err := NewProxy(config)
-	require.NoError(t, err)
-	return p
+	return newProxy(t, config)
 }
 
 func TestLongStreamingResponseIsNotCutByTimeout(t *testing.T) {
-	const timeout = 200 * time.Millisecond
-	// 12 chunks, 100 ms apart: ~1.1 s total, over 5x the timeout, never stalling
-	p := newTimeoutProxy(t, timeout, streamingUpstream(t, 0, 100*time.Millisecond, 12).URL)
-	start := time.Now()
-	rr := postRPC(p, "/", nil)
-	assert.Equal(t, http.StatusOK, rr.Code)
-	assert.Equal(t, 12*1000, rr.Body.Len(), "full body must arrive")
-	assert.Greater(t, time.Since(start), 5*timeout)
-	assert.False(t, p.hcm.GetHealthChecker("p0", "http").IsTainted())
+	bubble(t, func(t *testing.T) {
+		const timeout = 200 * time.Millisecond
+		// 12 chunks, 100 ms apart: ~1.1 s total, over 5x the timeout, never stalling
+		p := newTimeoutProxy(t, timeout, streamingUpstream(t, 0, 100*time.Millisecond, 12).URL)
+		start := time.Now()
+		rr := postRPC(p, "/", nil)
+		assert.Equal(t, http.StatusOK, rr.Code)
+		assert.Equal(t, 12*1000, rr.Body.Len(), "full body must arrive")
+		assert.Greater(t, time.Since(start), 5*timeout)
+		assert.False(t, p.hcm.GetHealthChecker("p0", "http").IsTainted())
+	})
 }
 
 func TestSlowFirstByteFailsOver(t *testing.T) {
-	const timeout = 200 * time.Millisecond
-	slow := streamingUpstream(t, time.Second, 0, 1)
-	fast := streamingUpstream(t, 0, 0, 1)
-	p := newTimeoutProxy(t, timeout, slow.URL, fast.URL)
-	start := time.Now()
-	rr := postRPC(p, "/", nil)
-	assert.Equal(t, http.StatusOK, rr.Code)
-	assert.Equal(t, 1000, rr.Body.Len())
-	assert.Less(t, time.Since(start), 800*time.Millisecond, "must give up on the slow provider after ~timeout")
-	assert.False(t, p.hcm.GetHealthChecker("p0", "http").IsTainted(), "one timeout may be the request's own")
-	for range suspectTaintThreshold - 1 {
-		assert.Equal(t, http.StatusOK, postRPC(p, "/", nil).Code)
-	}
-	assert.True(t, p.hcm.GetHealthChecker("p0", "http").IsTainted(), "slow on every request: tainted")
-	assert.False(t, p.hcm.GetHealthChecker("p1", "http").IsTainted())
+	bubble(t, func(t *testing.T) {
+		const timeout = 200 * time.Millisecond
+		slow := streamingUpstream(t, time.Second, 0, 1)
+		fast := streamingUpstream(t, 0, 0, 1)
+		p := newTimeoutProxy(t, timeout, slow.URL, fast.URL)
+		start := time.Now()
+		rr := postRPC(p, "/", nil)
+		assert.Equal(t, http.StatusOK, rr.Code)
+		assert.Equal(t, 1000, rr.Body.Len())
+		assert.Less(t, time.Since(start), 800*time.Millisecond, "must give up on the slow provider after ~timeout")
+		assert.False(t, p.hcm.GetHealthChecker("p0", "http").IsTainted(), "one timeout may be the request's own")
+		for range suspectTaintThreshold - 1 {
+			assert.Equal(t, http.StatusOK, postRPC(p, "/", nil).Code)
+		}
+		assert.True(t, p.hcm.GetHealthChecker("p0", "http").IsTainted(), "slow on every request: tainted")
+		assert.False(t, p.hcm.GetHealthChecker("p1", "http").IsTainted())
+	})
 }
 
 func TestStallMidResponseIsCutAndTainted(t *testing.T) {
-	const timeout = 200 * time.Millisecond
-	// Second chunk comes 2 s after the first: a stall well over the timeout
-	p := newTimeoutProxy(t, timeout, streamingUpstream(t, 0, 2*time.Second, 2).URL)
-	start := time.Now()
-	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{}`))
-	rr := httptest.NewRecorder()
-	// The response is aborted, not ended cleanly: cut short, it must not look complete
-	assert.PanicsWithValue(t, http.ErrAbortHandler, func() { p.ServeHTTP(rr, req) })
-	assert.Less(t, time.Since(start), time.Second, "stall must be cut after ~timeout")
-	assert.Equal(t, 1000, rr.Body.Len(), "only the data sent before the stall")
-	assert.True(t, p.hcm.GetHealthChecker("p0", "http").IsTainted())
+	bubble(t, func(t *testing.T) {
+		const timeout = 200 * time.Millisecond
+		// Second chunk comes 2 s after the first: a stall well over the timeout
+		p := newTimeoutProxy(t, timeout, streamingUpstream(t, 0, 2*time.Second, 2).URL)
+		start := time.Now()
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{}`))
+		rr := httptest.NewRecorder()
+		// The response is aborted, not ended cleanly: cut short, it must not look complete
+		assert.PanicsWithValue(t, http.ErrAbortHandler, func() { p.ServeHTTP(rr, req) })
+		assert.Less(t, time.Since(start), time.Second, "stall must be cut after ~timeout")
+		assert.Equal(t, 1000, rr.Body.Len(), "only the data sent before the stall")
+		assert.True(t, p.hcm.GetHealthChecker("p0", "http").IsTainted())
+	})
 }
 
 // A provider that resets the connection mid-response is at fault, even though
@@ -452,13 +466,15 @@ func (w *slowWriter) Write(b []byte) (int, error) {
 }
 
 func TestSlowClientIsNotBlamedOnProvider(t *testing.T) {
-	const timeout = 200 * time.Millisecond
-	// Provider is fast; the client takes 2x the timeout to accept each write
-	p := newTimeoutProxy(t, timeout, streamingUpstream(t, 0, 0, 3).URL)
-	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{}`))
-	w := &slowWriter{h: make(http.Header), delay: 2 * timeout}
-	p.ServeHTTP(w, req)
-	assert.False(t, p.hcm.GetHealthChecker("p0", "http").IsTainted())
+	bubble(t, func(t *testing.T) {
+		const timeout = 200 * time.Millisecond
+		// Provider is fast; the client takes 2x the timeout to accept each write
+		p := newTimeoutProxy(t, timeout, streamingUpstream(t, 0, 0, 3).URL)
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{}`))
+		w := &slowWriter{h: make(http.Header), delay: 2 * timeout}
+		p.ServeHTTP(w, req)
+		assert.False(t, p.hcm.GetHealthChecker("p0", "http").IsTainted())
+	})
 }
 
 func TestRetryAfterParsing(t *testing.T) {
@@ -492,13 +508,13 @@ type rateLimitedUpstream struct {
 	limited      atomic.Bool
 	retryAfter   string
 	live, probes atomic.Int32
-	*httptest.Server
+	URL          string
 }
 
 func newRateLimitedUpstream(t *testing.T, retryAfter string) *rateLimitedUpstream {
 	t.Helper()
 	u := &rateLimitedUpstream{retryAfter: retryAfter}
-	u.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	u.URL = fakeServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		switch {
 		case r.UserAgent() != userAgent:
@@ -515,58 +531,61 @@ func newRateLimitedUpstream(t *testing.T, retryAfter string) *rateLimitedUpstrea
 			return
 		}
 		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":"0x10"}`))
-	}))
-	t.Cleanup(u.Close)
+	})).URL
 	return u
 }
 
 func TestRateLimitedProviderRecoversViaProbe(t *testing.T) {
-	a := newRateLimitedUpstream(t, "") // no hint: 1 s default, doubling
-	b := newRateLimitedUpstream(t, "")
-	p := newTestProxy(t, "", httpTarget("a", a.URL), httpTarget("b", b.URL))
-	hcA := p.hcm.GetHealthChecker("a", "http")
+	bubble(t, func(t *testing.T) {
+		a := newRateLimitedUpstream(t, "") // no hint: 1 s default, doubling
+		b := newRateLimitedUpstream(t, "")
+		p := newTestProxy(t, "", httpTarget("a", a.URL), httpTarget("b", b.URL))
+		hcA := p.hcm.GetHealthChecker("a", "http")
 
-	a.limited.Store(true)
-	require.Equal(t, http.StatusOK, postRPC(p, "/", nil).Code, "fails over to b")
-	require.True(t, hcA.IsTainted())
+		a.limited.Store(true)
+		require.Equal(t, http.StatusOK, postRPC(p, "/", nil).Code, "fails over to b")
+		require.True(t, hcA.IsTainted())
 
-	// First probe after ~1 s: still limited, so a stays tainted and the wait doubles
-	time.Sleep(1300 * time.Millisecond)
-	assert.Equal(t, int32(1), a.probes.Load())
-	assert.True(t, hcA.IsTainted())
+		// First probe after ~1 s: still limited, so a stays tainted and the wait doubles
+		time.Sleep(1300 * time.Millisecond)
+		assert.Equal(t, int32(1), a.probes.Load())
+		assert.True(t, hcA.IsTainted())
 
-	// Limit lifts; the next probe (~2 s later) restores a
-	a.limited.Store(false)
-	for range 4 { // live traffic meanwhile goes to b only
+		// Limit lifts; the next probe (~2 s later) restores a
+		a.limited.Store(false)
+		for range 4 { // live traffic meanwhile goes to b only
+			require.Equal(t, http.StatusOK, postRPC(p, "/", nil).Code)
+		}
+		time.Sleep(2300 * time.Millisecond)
+		assert.Equal(t, int32(2), a.probes.Load())
+		assert.False(t, hcA.IsTainted())
+		assert.Equal(t, int32(1), a.live.Load(), "no live request reached a while it was limited")
+
+		// Back to priority order: a serves again
 		require.Equal(t, http.StatusOK, postRPC(p, "/", nil).Code)
-	}
-	time.Sleep(2300 * time.Millisecond)
-	assert.Equal(t, int32(2), a.probes.Load())
-	assert.False(t, hcA.IsTainted())
-	assert.Equal(t, int32(1), a.live.Load(), "no live request reached a while it was limited")
-
-	// Back to priority order: a serves again
-	require.Equal(t, http.StatusOK, postRPC(p, "/", nil).Code)
-	assert.Equal(t, int32(2), a.live.Load())
+		assert.Equal(t, int32(2), a.live.Load())
+	})
 }
 
 func TestRateLimitHonoursRetryAfter(t *testing.T) {
-	a := newRateLimitedUpstream(t, "3")
-	b := newRateLimitedUpstream(t, "")
-	p := newTestProxy(t, "", httpTarget("a", a.URL), httpTarget("b", b.URL))
-	hcA := p.hcm.GetHealthChecker("a", "http")
+	bubble(t, func(t *testing.T) {
+		a := newRateLimitedUpstream(t, "3")
+		b := newRateLimitedUpstream(t, "")
+		p := newTestProxy(t, "", httpTarget("a", a.URL), httpTarget("b", b.URL))
+		hcA := p.hcm.GetHealthChecker("a", "http")
 
-	a.limited.Store(true)
-	require.Equal(t, http.StatusOK, postRPC(p, "/", nil).Code)
-	a.limited.Store(false)
+		a.limited.Store(true)
+		require.Equal(t, http.StatusOK, postRPC(p, "/", nil).Code)
+		a.limited.Store(false)
 
-	time.Sleep(1500 * time.Millisecond) // past the 1 s default, before Retry-After
-	assert.True(t, hcA.IsTainted())
-	assert.Zero(t, a.probes.Load(), "no probe before Retry-After elapses")
+		time.Sleep(1500 * time.Millisecond) // past the 1 s default, before Retry-After
+		assert.True(t, hcA.IsTainted())
+		assert.Zero(t, a.probes.Load(), "no probe before Retry-After elapses")
 
-	time.Sleep(2000 * time.Millisecond)
-	assert.Equal(t, int32(1), a.probes.Load())
-	assert.False(t, hcA.IsTainted())
+		time.Sleep(2000 * time.Millisecond)
+		assert.Equal(t, int32(1), a.probes.Load())
+		assert.False(t, hcA.IsTainted())
+	})
 }
 
 // When every endpoint is tainted at once (likely a problem on our side), the
@@ -675,40 +694,39 @@ func TestExpensiveRequestTaintsOnlyTheFirstProvider(t *testing.T) {
 		{"5xx", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusInternalServerError) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var hits [3]atomic.Int32
-			targets := make([]NodeProviderConfig, 3)
-			for i := range targets {
-				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					hits[i].Add(1)
-					tc.handler(w, r)
-				}))
-				t.Cleanup(srv.Close)
-				targets[i] = httpTarget(fmt.Sprintf("p%d", i), srv.URL)
-			}
-			config := createConfig()
-			config.Path = t.Name()
-			config.Logger = quietLogger
-			config.Timeout = 100 * time.Millisecond
-			config.Targets = targets
-			p, err := NewProxy(config)
-			require.NoError(t, err)
-			t.Cleanup(p.hcm.Stop)
+			bubble(t, func(t *testing.T) {
+				var hits [3]atomic.Int32
+				targets := make([]NodeProviderConfig, 3)
+				for i := range targets {
+					srv := fakeServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						hits[i].Add(1)
+						tc.handler(w, r)
+					}))
+					targets[i] = httpTarget(fmt.Sprintf("p%d", i), srv.URL)
+				}
+				config := createConfig()
+				config.Path = t.Name()
+				config.Logger = quietLogger
+				config.Timeout = 100 * time.Millisecond
+				config.Targets = targets
+				p := newProxy(t, config)
 
-			assert.Equal(t, http.StatusServiceUnavailable, postRPC(p, "/", nil).Code)
-			assert.Equal(t, int32(1), hits[1].Load())
-			assert.Zero(t, hits[2].Load(), "failover stops after two")
-			for i := range targets {
-				assert.False(t, p.hcm.GetHealthChecker(fmt.Sprintf("p%d", i), "http").IsTainted(), "one request taints nobody")
-			}
+				assert.Equal(t, http.StatusServiceUnavailable, postRPC(p, "/", nil).Code)
+				assert.Equal(t, int32(1), hits[1].Load())
+				assert.Zero(t, hits[2].Load(), "failover stops after two")
+				for i := range targets {
+					assert.False(t, p.hcm.GetHealthChecker(fmt.Sprintf("p%d", i), "http").IsTainted(), "one request taints nobody")
+				}
 
-			// Only suspectTaintThreshold such requests in a row taint the first provider
-			for range suspectTaintThreshold - 1 {
-				assert.False(t, p.hcm.GetHealthChecker("p0", "http").IsTainted())
-				postRPC(p, "/", nil)
-			}
-			assert.True(t, p.hcm.GetHealthChecker("p0", "http").IsTainted(), "first provider of each request")
-			assert.False(t, p.hcm.GetHealthChecker("p1", "http").IsTainted(), "the second never counts")
-			assert.False(t, p.hcm.GetHealthChecker("p2", "http").IsTainted())
+				// Only suspectTaintThreshold such requests in a row taint the first provider
+				for range suspectTaintThreshold - 1 {
+					assert.False(t, p.hcm.GetHealthChecker("p0", "http").IsTainted())
+					postRPC(p, "/", nil)
+				}
+				assert.True(t, p.hcm.GetHealthChecker("p0", "http").IsTainted(), "first provider of each request")
+				assert.False(t, p.hcm.GetHealthChecker("p1", "http").IsTainted(), "the second never counts")
+				assert.False(t, p.hcm.GetHealthChecker("p2", "http").IsTainted())
+			})
 		})
 	}
 }
