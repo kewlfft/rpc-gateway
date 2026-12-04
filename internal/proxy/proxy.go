@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"strconv"
@@ -30,15 +31,11 @@ type Proxy struct {
 	healthyPool sync.Pool
 }
 
-// RandomizeProviders randomizes the order of providers using a simple time-based shuffle to avoid math/rand
+// RandomizeProviders randomizes the order of providers
 func (p *Proxy) RandomizeProviders() {
-	n := len(p.targets)
-	seed := uint64(time.Now().UnixNano())
-	for i := n - 1; i > 0; i-- {
-		seed = seed*6364136223846793005 + 1
-		j := int(seed % uint64(i+1))
+	rand.Shuffle(len(p.targets), func(i, j int) {
 		p.targets[i], p.targets[j] = p.targets[j], p.targets[i]
-	}
+	})
 }
 
 // NewProxy creates a new proxy
@@ -174,7 +171,19 @@ func joinQuery(provider, client string) string {
 	return provider + "&" + client
 }
 
-// copyResponse copies headers, status code, and body from the source response to the target response writer
+// appendPath appends an API path (with its leading slash) to a provider URL,
+// ahead of the URL's query if it has one and without doubling a trailing slash.
+func appendPath(base, path string) string {
+	base, query, hasQuery := strings.Cut(base, "?")
+	out := strings.TrimSuffix(base, "/") + path
+	if hasQuery {
+		out += "?" + query
+	}
+	return out
+}
+
+// copyResponse copies headers, status code, and body from the source response to the target response writer.
+// An error is the provider's if resp.Body recorded one (see stallTimeoutReader), else the client's.
 func (p *Proxy) copyResponse(w http.ResponseWriter, resp *http.Response) error {
 	maps.Copy(w.Header(), withoutHopByHop(resp.Header))
 	w.WriteHeader(resp.StatusCode)
@@ -184,16 +193,8 @@ func (p *Proxy) copyResponse(w http.ResponseWriter, resp *http.Response) error {
 	// ReadFrom and streams through its own bufio buffer instead).
 	buf := copyBufPool.Get().(*[]byte)
 	defer copyBufPool.Put(buf)
-	if _, err := io.CopyBuffer(w, resp.Body, *buf); err != nil {
-		// Check if this is a broken pipe error (client disconnected)
-		if isBrokenPipeError(err) {
-			// Don't treat broken pipe as a provider failure - it's a client disconnection
-			return fmt.Errorf("client disconnected: %w", err)
-		}
-		return fmt.Errorf("failed to stream response: %w", err)
-	}
-
-	return nil
+	_, err := io.CopyBuffer(w, resp.Body, *buf)
+	return err
 }
 
 // getConnectionType determines the connection type based on the request
@@ -208,6 +209,10 @@ func (p *Proxy) getConnectionType(r *http.Request) string {
 // 5xx on before failover stops: by then the request itself is the likely cause.
 const maxSuspectFailures = 2
 
+// suspectTaintThreshold is how many requests in a row must time out or get a
+// 5xx on a provider, with no success in between, before it is tainted.
+const suspectTaintThreshold = 3
+
 // requestState tracks one client request across the providers it is tried on.
 type requestState struct {
 	suspect int // timeouts and 5xx so far: may be caused by the request itself
@@ -215,8 +220,10 @@ type requestState struct {
 
 // handleProviderFailure taints the failed provider and logs the failure.
 // A timeout or 5xx (suspect) may be caused by the request itself, e.g. a
-// heavy trace or eth_call that is slow everywhere: only the first one of a
-// request taints, so one expensive request can't take every provider out.
+// heavy trace or eth_call that is slow everywhere. Only the first one of a
+// request counts against a provider, and the provider is tainted once
+// suspectTaintThreshold requests in a row have failed on it that way, so
+// expensive requests can't take healthy providers out.
 // Connection errors say something about the provider and always taint.
 func (p *Proxy) handleProviderFailure(target *NodeProvider, r *http.Request, rs *requestState, suspect bool, start time.Time, statusCode int, err error) {
 	name := target.Name()
@@ -226,8 +233,14 @@ func (p *Proxy) handleProviderFailure(target *NodeProvider, r *http.Request, rs 
 	if suspect {
 		rs.suspect++
 	}
-	if hc := target.HealthChecker(connectionType); hc != nil && (!suspect || rs.suspect == 1) {
-		hc.TaintHTTP()
+	if hc := target.HealthChecker(connectionType); hc != nil {
+		switch {
+		case !suspect:
+			hc.TaintHTTP()
+		case rs.suspect == 1 && hc.suspectFailures.Add(1) >= suspectTaintThreshold:
+			hc.suspectFailures.Store(0)
+			hc.TaintHTTP()
+		}
 	}
 
 	p.logger.Debug("provider failed, trying next",
@@ -265,16 +278,24 @@ var copyBufPool = sync.Pool{New: func() any { b := make([]byte, 32<<10); return 
 
 // stallTimeoutReader arms the timer for the duration of each Read only, so time
 // spent writing to a slow client is never counted against the provider.
+//
+// It also records a failed read in err, which tells a provider failing
+// mid-response from a client that stopped reading: the copy returns an error
+// either way, and both sides can fail with the same one (connection reset).
 type stallTimeoutReader struct {
 	io.ReadCloser
 	timer   *time.Timer
 	timeout time.Duration
+	err     error // first read error other than io.EOF
 }
 
 func (s *stallTimeoutReader) Read(b []byte) (int, error) {
 	s.timer.Reset(s.timeout)
 	n, err := s.ReadCloser.Read(b)
 	s.timer.Stop()
+	if err != nil && err != io.EOF && s.err == nil {
+		s.err = err
+	}
 	return n, err
 }
 
@@ -361,7 +382,8 @@ func (p *Proxy) forwardRequest(w http.ResponseWriter, r *http.Request, rs *reque
 	defer resp.Body.Close()
 	// Headers are in: from now on the timeout applies to each body read, not the total
 	timer.Stop()
-	resp.Body = &stallTimeoutReader{ReadCloser: resp.Body, timer: timer, timeout: p.timeout}
+	respBody := &stallTimeoutReader{ReadCloser: resp.Body, timer: timer, timeout: p.timeout}
+	resp.Body = respBody
 
 	// A bad request (e.g. a GET, malformed JSON) gets the same answer from every
 	// provider: try the next one without tainting, and hand the last answer back.
@@ -391,27 +413,31 @@ func (p *Proxy) forwardRequest(w http.ResponseWriter, r *http.Request, rs *reque
 		return forwardRetry
 	}
 
+	// The provider answered: earlier timeouts or 5xx on it were the requests' own
+	if hc := target.httpChecker; hc != nil && hc.suspectFailures.Load() != 0 {
+		hc.suspectFailures.Store(0)
+	}
+
 	if err := p.copyResponse(w, resp); err != nil {
-		// Check if this is a broken pipe error (client disconnected)
-		if isBrokenPipeError(err) {
+		// Headers are already sent, so there is no failing over either way
+		if respBody.err == nil {
+			// The write failed: client gone or too slow to read. Not the provider's fault
 			p.logger.Debug("Client disconnected during response streaming",
 				"error", err,
 				"url", urlPath,
 				"method", r.Method)
-			// Don't taint provider for client disconnection and don't retry
 			return forwardDone
 		}
-
-		p.logger.Error("Failed to copy response",
+		p.logger.Error("Provider failed during response streaming",
 			"error", err,
-			"url", urlPath,
-			"method", r.Method)
-		p.handleProviderFailure(target, r, rs, false, start, resp.StatusCode, err)
-		// Headers are already sent: retrying would corrupt the response
-		p.logger.Warn("Provider failed during streaming, cannot retry to avoid response corruption",
 			"provider", name,
+			"url", urlPath,
+			"method", r.Method,
 			"path", p.hcm.path)
-		return forwardDone
+		p.handleProviderFailure(target, r, rs, false, start, resp.StatusCode, err)
+		// Abort the connection instead of ending the response cleanly: a chunked
+		// response cut short would otherwise look complete to the client
+		panic(http.ErrAbortHandler)
 	}
 
 	p.logSuccessfulRequest(r, name, resp.StatusCode, start)
@@ -505,7 +531,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		url := target.config.Connection.HTTP.URL
 		if p.chainType == "tron" {
 			// Escaped form, so encoded characters (e.g. %3F) keep their meaning
-			url += r.URL.EscapedPath()
+			url = appendPath(url, r.URL.EscapedPath())
 		}
 
 		last := i == len(healthyProviders)-1

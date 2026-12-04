@@ -86,6 +86,7 @@ type TaintConfig struct {
 	Wait              time.Duration // optional provider hint (Retry-After); overrides backoff
 	Probe             bool          // on expiry, untaint only if a health probe succeeds
 	Recheck           bool          // no timer: lifted only by a passing scheduled check after the wait
+	CloseSessions     bool          // what open sessions receive is stale: end them (see onUnhealthy)
 }
 
 var (
@@ -177,15 +178,18 @@ type HealthChecker struct {
 	mu                  sync.Mutex // Only for taint state
 	isTainted           atomic.Bool
 	wrongChain          atomic.Bool // chain ID differs from the path's majority: excluded, set by the manager
+	verifyNetwork       atomic.Bool // the path's endpoints disagree on the network: re-read it, set by the manager
 
 	// Taint state
 	taint TaintState
 
 	// Called after each successful block number update; set before Start
 	onBlockNumberUpdate BlockNumberUpdateCallback
-	// Called when the endpoint is judged unhealthy (health-check taint or
+	// Called when what the endpoint serves is judged wrong (block lag or
 	// wrong chain), to end sessions open on it; set before Start
 	onUnhealthy func()
+	// Consecutive live requests that timed out or got a 5xx; see Proxy.handleProviderFailure
+	suspectFailures atomic.Uint32
 }
 
 func NewHealthChecker(config HealthCheckerConfig) *HealthChecker {
@@ -220,9 +224,15 @@ func (h *HealthChecker) checkSolanaSlotViaWebSocket(conn *websocket.Conn) (uint6
 		return 0, fmt.Errorf("slotSubscribe failed: %w", err)
 	}
 
-	var subResp struct{ Result any }
+	var subResp struct {
+		Result any
+		Error  *JSONRPCError
+	}
 	if err := conn.ReadJSON(&subResp); err != nil {
 		return 0, fmt.Errorf("subscription response failed: %w", err)
+	}
+	if subResp.Error != nil {
+		return 0, fmt.Errorf("slotSubscribe RPC error: %s", subResp.Error.Message)
 	}
 	subID := subResp.Result
 
@@ -446,7 +456,7 @@ func (h *HealthChecker) checkBlockNumber(ctx context.Context, withNetwork bool) 
 
 		// Latest block header only: getnowblock returns the whole block with
 		// its transactions (~275 KB), slow enough to time out over long paths
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, h.config.URL+"/wallet/getblock", strings.NewReader(`{"detail":false}`))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, appendPath(h.config.URL, "/wallet/getblock"), strings.NewReader(`{"detail":false}`))
 		if err != nil {
 			return sample, fmt.Errorf("failed to create request: %w", err)
 		}
@@ -517,7 +527,7 @@ func (h *HealthChecker) checkBlockNumber(ctx context.Context, withNetwork bool) 
 // tronGenesisHash returns the hash of block 0, which tells Tron mainnet from
 // its testnets (Nile, Shasta).
 func (h *HealthChecker) tronGenesisHash(ctx context.Context) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, h.config.URL+"/wallet/getblockbynum", strings.NewReader(`{"num":0}`))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, appendPath(h.config.URL, "/wallet/getblockbynum"), strings.NewReader(`{"num":0}`))
 	if err != nil {
 		return "", fmt.Errorf("failed to create request: %w", err)
 	}
@@ -573,7 +583,8 @@ func (h *HealthChecker) checkEthCall(c context.Context) error {
 // CheckAndSetHealth makes the following calls
 //   - `eth_blockNumber` - latest block, judged by the manager's gates; on EVM
 //     its network fingerprint too (chain ID; genesis hash on Solana and
-//     Tron), but only on the first check and when recovering
+//     Tron), but only on the first check, when recovering, and while the
+//     path's endpoints disagree on it
 //   - `eth_call` - SHA-256 precompile probe (runs sequentially after block number check)
 //
 // And sets the health status based on the responses.
@@ -624,8 +635,8 @@ func (h *HealthChecker) liftRecheckTaint() {
 	h.logRemoved()
 }
 
-// SetUnhealthyCallback sets the function called when health checks judge the
-// endpoint unhealthy. It must be called before Start.
+// SetUnhealthyCallback sets the function called when the endpoint is found
+// lagging or on the wrong chain. It must be called before Start.
 func (h *HealthChecker) SetUnhealthyCallback(callback func()) {
 	h.onUnhealthy = callback
 }
@@ -638,12 +649,13 @@ func (h *HealthChecker) SetBlockNumberUpdateCallback(callback BlockNumberUpdateC
 
 // checkAndSetBlockNumberHealth records a new block sample and runs the
 // manager's gates on it; false if the block number could not be fetched.
-// A recovering endpoint re-reads its chain ID, in case its URL now serves another chain.
+// A recovering endpoint re-reads its chain ID, in case its URL now serves another
+// chain; so does every endpoint of a path whose endpoints disagree on it.
 func (h *HealthChecker) checkAndSetBlockNumberHealth(recovering bool) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), h.config.Timeout)
 	defer cancel()
 
-	sample, err := h.checkBlockNumber(ctx, recovering)
+	sample, err := h.checkBlockNumber(ctx, recovering || h.verifyNetwork.Load())
 	if err != nil {
 		h.taintCheckFailure(fmt.Sprintf("%s: %v", h.blockCheckMethod(), err), err)
 		return false
@@ -821,9 +833,11 @@ func (h *HealthChecker) Taint(cfg TaintConfig) {
 	}
 	h.config.Logger.Info("provider tainted", logArgs...)
 
-	// Health-check failures (lag, errors, eth_call) mean what open sessions
-	// receive is wrong or stale; a live-request or 429 taint doesn't
-	if cfg.Recheck && h.onUnhealthy != nil {
+	// A lagging endpoint feeds its open sessions stale data. Other taints say
+	// nothing about them: a failed check is about a new connection (a provider
+	// may refuse those while serving the open ones), and a session whose
+	// upstream is dead ends by its own ping timeout
+	if cfg.CloseSessions && h.onUnhealthy != nil {
 		h.onUnhealthy()
 	}
 }
@@ -892,6 +906,14 @@ func (h *HealthChecker) TaintHealthCheck(detail ...string) {
 	if len(detail) > 0 && detail[0] != "" {
 		cfg.Detail = detail[0]
 	}
+	h.Taint(cfg)
+}
+
+// TaintBlockLag is TaintHealthCheck for an endpoint behind its peers, which
+// also ends the sessions open on it.
+func (h *HealthChecker) TaintBlockLag(detail string) {
+	cfg := healthCheckTaintConfig
+	cfg.Detail, cfg.CloseSessions = detail, true
 	h.Taint(cfg)
 }
 

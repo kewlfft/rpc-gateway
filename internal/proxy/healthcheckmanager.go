@@ -19,9 +19,10 @@ type HealthCheckManager struct {
 	checkerMap map[string]*HealthChecker // key: "name:connectionType"
 	timeout    time.Duration
 
-	lagMu         sync.Mutex  // serializes checkBlockLag
-	chainConflict atomic.Bool // endpoints disagree on the chain ID: path not served
-	logger        *slog.Logger
+	lagMu             sync.Mutex  // serializes checkBlockLag
+	unconfirmedLeader string      // provider last set aside as block reference; under lagMu
+	chainConflict     atomic.Bool // endpoints disagree on the chain ID: path not served
+	logger            *slog.Logger
 }
 
 // NewHealthCheckManager creates a new health check manager
@@ -110,7 +111,15 @@ func (h *HealthCheckManager) GetHealthChecker(name string, connectionType string
 }
 
 // checkBlockLag taints every endpoint whose latest block is more than
-// BlockDiffThreshold behind the highest block of the current check cycle.
+// BlockDiffThreshold behind the reference block of the current check cycle.
+//
+// The reference is the highest block of the cycle, provided another provider
+// confirms it by being within the threshold of it. A leader that is further
+// ahead of every other provider can't be told from one reporting a bogus
+// block, so with three providers or more it is set aside (neither trusted nor
+// tainted) and the highest block of the others is the reference. With two
+// providers there is nobody to confirm either side: the highest block wins.
+// Providers count when in service (not tainted) or checked in this cycle.
 //
 // All checks of a path fire together, so an endpoint that answers before the
 // leader must be judged again once the leader's block arrives: every fresh
@@ -130,39 +139,109 @@ func (h *HealthCheckManager) checkBlockLag(now time.Time) {
 	window := h.timeout + time.Second // covers one cycle: 500 ms WS stagger + response time
 	fresh := make([]*HealthChecker, 0, len(h.checkers))
 	samples := make([]blockSample, 0, len(h.checkers))
-	var top blockSample
+	providers := make(map[string]struct{}, len(h.checkers))
 	for _, c := range h.checkers {
+		if c.wrongChain.Load() {
+			continue // on another chain: its block can't be compared
+		}
+		if !c.IsTainted() {
+			providers[c.config.Name] = struct{}{} // in service, even if yet to answer this cycle
+		}
 		s := c.sample.Load()
-		if s == nil || now.Sub(s.at) > window || c.wrongChain.Load() {
-			continue // stale, or on another chain: its block can't be compared
+		if s == nil || now.Sub(s.at) > window {
+			continue // stale
 		}
 		fresh = append(fresh, c)
 		samples = append(samples, *s)
-		if s.block > top.block || (s.block == top.block && s.at.Before(top.at)) {
-			top = *s
-		}
+		providers[c.config.Name] = struct{}{}
 	}
 	if len(fresh) == 0 {
 		return
 	}
 
+	// top returns the highest sample (the earliest of equals) and its provider,
+	// leaving out one provider's endpoints.
+	top := func(without string) (best blockSample, name string) {
+		for i, c := range fresh {
+			s := samples[i]
+			if c.config.Name == without {
+				continue
+			}
+			if name == "" || s.block > best.block || (s.block == best.block && s.at.Before(best.at)) {
+				best, name = s, c.config.Name
+			}
+		}
+		return best, name
+	}
+
+	ref, leader := top("")
+	if len(providers) >= 3 {
+		// Other providers by what they say of the leader's block: within the
+		// threshold of it (confirms), known to be behind it, or can't tell yet
+		confirmed, undecided := false, false
+		behind := make(map[string]struct{}, len(providers))
+		for i, c := range fresh {
+			if c.config.Name == leader {
+				continue
+			}
+			switch lagging, known, _ := h.lag(ref, samples[i]); {
+			case !known:
+				undecided = true
+			case lagging:
+				behind[c.config.Name] = struct{}{}
+			default:
+				confirmed = true
+			}
+		}
+		if !confirmed {
+			// Warn once, and only when it is settled: two providers or more
+			// behind and none left to hear. The first answer of every cycle
+			// is unconfirmed for a moment, which is not worth a log line
+			if !undecided && len(behind) >= 2 && h.unconfirmedLeader != leader {
+				h.unconfirmedLeader = leader
+				h.logger.Warn("provider ahead of all others by more than the threshold: its block is not used as the reference",
+					"path", h.path, "name", leader, "block", ref.block)
+			}
+			ref, _ = top(leader)
+		} else if h.unconfirmedLeader == leader {
+			h.unconfirmedLeader = "" // its lead is confirmed now
+		}
+	}
+	// A provider set aside earlier that is back among the others
+	if flagged := h.unconfirmedLeader; flagged != "" && flagged != leader {
+		for _, c := range fresh {
+			if c.config.Name == flagged {
+				h.unconfirmedLeader = ""
+				h.logger.Info("provider back in line with the others' blocks", "path", h.path, "name", flagged)
+				break
+			}
+		}
+	}
+
 	for i, c := range fresh {
 		s := samples[i]
-		var allowance uint64
-		if skew := top.at.Sub(s.at); skew > 0 {
-			if !top.rateOK {
-				continue // can't tell lag from answering earlier yet
-			}
-			allowance = uint64(math.Ceil(top.rate * skew.Seconds()))
-		}
-		// Equivalent to: top - block > threshold + allowance, without underflow
-		if top.block > s.block+h.config.BlockDiffThreshold+allowance {
-			c.TaintHealthCheck(fmt.Sprintf(
+		if lagging, _, allowance := h.lag(ref, s); lagging {
+			c.TaintBlockLag(fmt.Sprintf(
 				"block lag: block=%d max=%d threshold=%d allowance=%d",
-				s.block, top.block, h.config.BlockDiffThreshold, allowance,
+				s.block, ref.block, h.config.BlockDiffThreshold, allowance,
 			))
 		}
 	}
+}
+
+// lag reports whether s is more than BlockDiffThreshold behind ref, allowing
+// for the blocks produced since s when it was taken earlier (allowance, at
+// ref's measured block rate). known is false when that rate isn't measured
+// yet: lag can't be told from answering earlier.
+func (h *HealthCheckManager) lag(ref, s blockSample) (lagging, known bool, allowance uint64) {
+	if skew := ref.at.Sub(s.at); skew > 0 {
+		if !ref.rateOK {
+			return false, false, 0
+		}
+		allowance = uint64(math.Ceil(ref.rate * skew.Seconds()))
+	}
+	// Equivalent to: ref - block > threshold + allowance, without underflow
+	return ref.block > s.block+h.config.BlockDiffThreshold+allowance, true, allowance
 }
 
 // checkNetworks compares the network fingerprints the path's endpoints report
@@ -200,6 +279,10 @@ func (h *HealthCheckManager) checkNetworks() bool {
 	for _, c := range h.checkers {
 		n := h.network(c)
 		wrong := majority != "" && n != "" && n != majority
+		// An endpoint in the minority, or all of them with no majority, re-read
+		// their fingerprint on each check, so a one-off wrong answer corrects
+		// itself instead of lasting until a restart
+		c.verifyNetwork.Store(wrong || conflict)
 		if wrong != c.wrongChain.Load() {
 			c.wrongChain.Store(wrong)
 			if wrong {

@@ -52,8 +52,8 @@ func NewWebSocketProxy(targetURL string, timeout time.Duration, logger *slog.Log
 
 // CloseSessions ends every open session, telling clients to reconnect (close
 // code 1012, service restart) so they are routed to a healthy provider. A
-// health taint only steers new connections; without this, long-lived
-// subscribers would stay on a lagging or wrong-chain provider indefinitely.
+// taint only steers new connections; without this, long-lived subscribers
+// would stay on a lagging or wrong-chain provider indefinitely.
 func (p *WebSocketProxy) CloseSessions() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()

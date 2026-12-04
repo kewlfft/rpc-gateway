@@ -23,6 +23,7 @@ const (
 	serverReadTimeout       = 90 * time.Second
 	serverReadHeaderTimeout = 10 * time.Second
 	serverIdleTimeout       = 90 * time.Second
+	shutdownGrace           = 5 * time.Second // for requests in flight when stopping
 )
 
 type RPCGateway struct {
@@ -62,9 +63,13 @@ func isUnexpectedServerError(err error) bool {
 func (r *RPCGateway) Stop() {
 	slog.Info("shutting down rpc-gateway")
 
-	// Stop main server
-	if err := r.server.Close(); isUnexpectedServerError(err) {
-		slog.Error("error stopping rpc-gateway server", "error", err)
+	// Stop main server: let requests in flight finish, within shutdownGrace
+	ctx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
+	defer cancel()
+	if err := r.server.Shutdown(ctx); err != nil {
+		if err := r.server.Close(); isUnexpectedServerError(err) {
+			slog.Error("error stopping rpc-gateway server", "error", err)
+		}
 	}
 
 	// Stop health check managers last
@@ -73,6 +78,47 @@ func (r *RPCGateway) Stop() {
 	}
 
 	slog.Info("rpc-gateway shutdown complete")
+}
+
+// validate rejects configs that would misbehave silently: a missing interval
+// makes health checks run back to back, a zero timeout fails every request,
+// and duplicate paths or provider names shadow each other.
+func (c RPCGatewayConfig) validate() error {
+	if c.Port == "" {
+		return errors.New("invalid config: port is required")
+	}
+	paths := make(map[string]bool, len(c.Proxies))
+	for _, p := range c.Proxies {
+		switch {
+		case p.Path == "":
+			return errors.New("invalid config: proxy without a path")
+		case paths[p.Path]:
+			return fmt.Errorf("invalid config: duplicate path %q", p.Path)
+		}
+		paths[p.Path] = true
+		if timeout, err := time.ParseDuration(p.Timeout); err != nil || timeout <= 0 {
+			return fmt.Errorf("invalid config: path %q: timeout %q must be a positive duration", p.Path, p.Timeout)
+		}
+		if p.HealthChecks.Interval <= 0 {
+			return fmt.Errorf("invalid config: path %q: healthChecks.interval must be a positive duration", p.Path)
+		}
+		if len(p.Targets) == 0 {
+			return fmt.Errorf("invalid config: path %q has no targets", p.Path)
+		}
+		names := make(map[string]bool, len(p.Targets))
+		for _, t := range p.Targets {
+			switch {
+			case t.Name == "":
+				return fmt.Errorf("invalid config: path %q: target without a name", p.Path)
+			case names[t.Name]:
+				return fmt.Errorf("invalid config: path %q: duplicate target name %q", p.Path, t.Name)
+			case t.Connection.HTTP.URL == "" && t.Connection.WebSocket.URL == "":
+				return fmt.Errorf("invalid config: path %q: target %q has no URL", p.Path, t.Name)
+			}
+			names[t.Name] = true
+		}
+	}
+	return nil
 }
 
 func NewRPCGateway(config RPCGatewayConfig) (*RPCGateway, error) {
@@ -87,6 +133,10 @@ func NewRPCGateway(config RPCGatewayConfig) (*RPCGateway, error) {
 	logLevel, exists := logLevelMap[logLevelStr]
 	if !exists {
 		logLevel = slog.LevelWarn // Default to warn
+	}
+
+	if err := config.validate(); err != nil {
+		return nil, err
 	}
 
 	proxies := make(map[string]*proxy.Proxy, len(config.Proxies))

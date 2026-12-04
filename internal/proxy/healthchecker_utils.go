@@ -4,11 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	jsonv2 "encoding/json/v2"
@@ -40,13 +38,6 @@ func statusError(resp *http.Response) error {
 		return &rateLimitedError{retryAfter(resp.Header)}
 	}
 	return fmt.Errorf("unexpected status code: %d", resp.StatusCode)
-}
-
-// isBrokenPipeError checks if an error is a broken pipe / client disconnect error.
-func isBrokenPipeError(err error) bool {
-	return errors.Is(err, syscall.EPIPE) ||
-		errors.Is(err, syscall.ECONNRESET) ||
-		errors.Is(err, net.ErrClosed)
 }
 
 // sha256PrecompileProbe is eth_call against the EVM SHA-256 precompile (0x02).

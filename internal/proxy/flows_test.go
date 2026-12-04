@@ -7,10 +7,12 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -130,9 +132,13 @@ func TestClientErrorsDoNotTaintProviders(t *testing.T) {
 	assert.False(t, ta)
 	assert.False(t, tb)
 
-	// A real provider error still taints
+	// A real provider error still taints, once it repeats
 	statusA = http.StatusBadGateway
-	assert.Equal(t, http.StatusOK, postRPC(p, "/", nil).Code)
+	for range suspectTaintThreshold {
+		ta, _ = tainted()
+		assert.False(t, ta)
+		assert.Equal(t, http.StatusOK, postRPC(p, "/", nil).Code)
+	}
 	ta, _ = tainted()
 	assert.True(t, ta)
 }
@@ -373,7 +379,11 @@ func TestSlowFirstByteFailsOver(t *testing.T) {
 	assert.Equal(t, http.StatusOK, rr.Code)
 	assert.Equal(t, 1000, rr.Body.Len())
 	assert.Less(t, time.Since(start), 800*time.Millisecond, "must give up on the slow provider after ~timeout")
-	assert.True(t, p.hcm.GetHealthChecker("p0", "http").IsTainted())
+	assert.False(t, p.hcm.GetHealthChecker("p0", "http").IsTainted(), "one timeout may be the request's own")
+	for range suspectTaintThreshold - 1 {
+		assert.Equal(t, http.StatusOK, postRPC(p, "/", nil).Code)
+	}
+	assert.True(t, p.hcm.GetHealthChecker("p0", "http").IsTainted(), "slow on every request: tainted")
 	assert.False(t, p.hcm.GetHealthChecker("p1", "http").IsTainted())
 }
 
@@ -382,10 +392,53 @@ func TestStallMidResponseIsCutAndTainted(t *testing.T) {
 	// Second chunk comes 2 s after the first: a stall well over the timeout
 	p := newTimeoutProxy(t, timeout, streamingUpstream(t, 0, 2*time.Second, 2).URL)
 	start := time.Now()
-	rr := postRPC(p, "/", nil)
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{}`))
+	rr := httptest.NewRecorder()
+	// The response is aborted, not ended cleanly: cut short, it must not look complete
+	assert.PanicsWithValue(t, http.ErrAbortHandler, func() { p.ServeHTTP(rr, req) })
 	assert.Less(t, time.Since(start), time.Second, "stall must be cut after ~timeout")
 	assert.Equal(t, 1000, rr.Body.Len(), "only the data sent before the stall")
 	assert.True(t, p.hcm.GetHealthChecker("p0", "http").IsTainted())
+}
+
+// A provider that resets the connection mid-response is at fault, even though
+// a client going away fails with the same error (connection reset).
+func TestProviderResetMidResponseIsTainted(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Length", "100000")
+		_, _ = w.Write([]byte(strings.Repeat("x", 1000)))
+		w.(http.Flusher).Flush()
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		_ = conn.(*net.TCPConn).SetLinger(0) // close with RST
+		_ = conn.Close()
+	}))
+	t.Cleanup(srv.Close)
+	p := newTimeoutProxy(t, time.Second, srv.URL)
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{}`))
+	assert.PanicsWithValue(t, http.ErrAbortHandler, func() { p.ServeHTTP(httptest.NewRecorder(), req) })
+	assert.True(t, p.hcm.GetHealthChecker("p0", "http").IsTainted())
+}
+
+// failingWriter fails every body write, like a client that is gone or timed out.
+type failingWriter struct {
+	discardWriter
+	err error
+}
+
+func (w *failingWriter) Write([]byte) (int, error) { return 0, w.err }
+
+func TestClientWriteErrorIsNotBlamedOnProvider(t *testing.T) {
+	for _, err := range []error{syscall.ECONNRESET, os.ErrDeadlineExceeded} {
+		p := newTimeoutProxy(t, time.Second, streamingUpstream(t, 0, 0, 3).URL)
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{}`))
+		w := &failingWriter{discardWriter: discardWriter{h: make(http.Header)}, err: err}
+		assert.NotPanics(t, func() { p.ServeHTTP(w, req) })
+		assert.False(t, p.hcm.GetHealthChecker("p0", "http").IsTainted(), err.Error())
+	}
 }
 
 // slowWriter accepts data slowly, like a client on a poor link.
@@ -540,16 +593,18 @@ func TestAllTaintedProvidersAreTriedAsLastResort(t *testing.T) {
 	assert.Zero(t, wrongServed.Load())
 }
 
-// A health taint must end sessions already open on the provider, telling
-// clients to reconnect (1012), or long-lived subscribers would stay on a
-// lagging or wrong-chain provider; short live-request and 429 taints must not.
+// A lagging or wrong-chain provider must end the sessions already open on it,
+// telling clients to reconnect (1012), or long-lived subscribers would stay
+// on it. Other taints must not: a failed check is about a new connection, not
+// the open ones, and neither is a live-request failure or a 429.
 func TestUnhealthyProviderClosesOpenWebSocketSessions(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		taint  func(hcm *HealthCheckManager, hc *HealthChecker)
 		closes bool
 	}{
-		{"health check failure", func(_ *HealthCheckManager, hc *HealthChecker) { hc.TaintHealthCheck("block lag") }, true},
+		{"block lag", func(_ *HealthCheckManager, hc *HealthChecker) { hc.TaintBlockLag("block lag") }, true},
+		{"health check failure", func(_ *HealthCheckManager, hc *HealthChecker) { hc.TaintHealthCheck("timeout") }, false},
 		{"wrong chain", func(hcm *HealthCheckManager, hc *HealthChecker) {
 			hcm.lagMu.Lock()
 			defer hcm.lagMu.Unlock()
@@ -640,11 +695,20 @@ func TestExpensiveRequestTaintsOnlyTheFirstProvider(t *testing.T) {
 			t.Cleanup(p.hcm.Stop)
 
 			assert.Equal(t, http.StatusServiceUnavailable, postRPC(p, "/", nil).Code)
-			assert.True(t, p.hcm.GetHealthChecker("p0", "http").IsTainted(), "first failure taints")
-			assert.False(t, p.hcm.GetHealthChecker("p1", "http").IsTainted(), "second does not")
-			assert.False(t, p.hcm.GetHealthChecker("p2", "http").IsTainted())
 			assert.Equal(t, int32(1), hits[1].Load())
 			assert.Zero(t, hits[2].Load(), "failover stops after two")
+			for i := range targets {
+				assert.False(t, p.hcm.GetHealthChecker(fmt.Sprintf("p%d", i), "http").IsTainted(), "one request taints nobody")
+			}
+
+			// Only suspectTaintThreshold such requests in a row taint the first provider
+			for range suspectTaintThreshold - 1 {
+				assert.False(t, p.hcm.GetHealthChecker("p0", "http").IsTainted())
+				postRPC(p, "/", nil)
+			}
+			assert.True(t, p.hcm.GetHealthChecker("p0", "http").IsTainted(), "first provider of each request")
+			assert.False(t, p.hcm.GetHealthChecker("p1", "http").IsTainted(), "the second never counts")
+			assert.False(t, p.hcm.GetHealthChecker("p2", "http").IsTainted())
 		})
 	}
 }
@@ -668,4 +732,24 @@ func TestConnectionErrorsStillTaintEveryProvider(t *testing.T) {
 	for _, n := range []string{"d0", "d1", "d2"} {
 		assert.True(t, p.hcm.GetHealthChecker(n, "http").IsTainted(), n)
 	}
+}
+
+// A success between two slow requests clears the count: occasional heavy
+// requests never add up to a taint.
+func TestSuccessResetsSuspectFailures(t *testing.T) {
+	var fail atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if fail.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	p := newTimeoutProxy(t, time.Second, srv.URL)
+	for range 2 * suspectTaintThreshold {
+		fail.Store(true)
+		postRPC(p, "/", nil)
+		fail.Store(false)
+		assert.Equal(t, http.StatusOK, postRPC(p, "/", nil).Code)
+	}
+	assert.False(t, p.hcm.GetHealthChecker("p0", "http").IsTainted())
 }

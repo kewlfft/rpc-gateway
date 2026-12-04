@@ -390,8 +390,9 @@ func wsProbe(ctx context.Context, item urlItem, timeout time.Duration) (string, 
 }
 
 func probeOne(item urlItem, timeout time.Duration, client *http.Client) result {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
+	// No overall deadline: the timeout is per request (HTTP client) and per
+	// connection (dialWS), so a slow first step doesn't fail the later ones
+	ctx := context.Background()
 	t0 := time.Now()
 	var val string
 	var flags []string
@@ -453,7 +454,10 @@ func main() {
 		os.Exit(2)
 	}
 	var cfg rpcgateway.RPCGatewayConfig
-	if err := yaml.Unmarshal(raw, &cfg); err != nil {
+	// Strict, as the gateway reads it: unknown keys are errors
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	dec.KnownFields(true)
+	if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
 	}

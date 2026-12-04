@@ -133,3 +133,29 @@ func TestPerformEthCallHealthCheckSendsProviderHeaders(t *testing.T) {
 	assert.NoError(t, performEthCallHealthCheck(t.Context(), client, server.URL, map[string]string{"X-Api-Key": "secret"}))
 	assert.ErrorContains(t, performEthCallHealthCheck(t.Context(), client, server.URL, nil), "unexpected status code: 401")
 }
+
+func TestAppendPath(t *testing.T) {
+	for base, want := range map[string]string{
+		"https://tron.example":           "https://tron.example/wallet/getblock",
+		"https://tron.example/":          "https://tron.example/wallet/getblock",
+		"https://tron.example/v1?key=ab": "https://tron.example/v1/wallet/getblock?key=ab",
+		"https://tron.example/?key=ab":   "https://tron.example/wallet/getblock?key=ab",
+	} {
+		assert.Equal(t, want, appendPath(base, "/wallet/getblock"), base)
+	}
+}
+
+// Live requests treat a redirect as a provider failure, so a health check
+// must not follow one and pass.
+func TestHealthCheckDoesNotFollowRedirects(t *testing.T) {
+	good := httptest.NewServer(http.HandlerFunc(mockEVMHealthRPC))
+	t.Cleanup(good.Close)
+	redirecting := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, good.URL, http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(redirecting.Close)
+	hc := NewHealthChecker(HealthCheckerConfig{Logger: quietLogger, URL: redirecting.URL, Name: "p", Path: t.Name(), Timeout: time.Second})
+	t.Cleanup(hc.Stop)
+	hc.CheckAndSetHealth()
+	assert.True(t, hc.IsTainted())
+}

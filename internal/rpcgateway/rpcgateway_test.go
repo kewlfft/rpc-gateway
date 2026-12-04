@@ -59,12 +59,15 @@ func TestSetRandomizeProvidersShufflesOnlyOnce(t *testing.T) {
 		Port:               "3000",
 		RandomizeProviders: true, // already shuffled by the constructor
 		Proxies: []ProxyConfig{{
-			Path:    "test",
-			Timeout: "1s",
-			Targets: []proxy.NodeProviderConfig{
-				{Name: "a"}, {Name: "b"}, {Name: "c"}, {Name: "d"}, {Name: "e"},
-			},
+			Path:         "test",
+			Timeout:      "1s",
+			HealthChecks: proxy.HealthCheckConfig{Interval: time.Second},
 		}},
+	}
+	for _, name := range []string{"a", "b", "c", "d", "e"} {
+		config.Proxies[0].Targets = append(config.Proxies[0].Targets, proxy.NodeProviderConfig{
+			Name: name, Connection: proxy.ConnectionConfig{HTTP: proxy.HTTPConnection{URL: "http://" + name}},
+		})
 	}
 	gateway, err := NewRPCGateway(config)
 	require.NoError(t, err)
@@ -95,6 +98,8 @@ port: "3000"
 proxies:
   - path: eth
     timeout: 1s
+    healthChecks:
+      interval: 60s
     targets:
       - name: p1
         connection:
@@ -112,4 +117,45 @@ proxies:
 	// So is a typo in a nested key
 	_, err = NewRPCGatewayFromConfigFile(write(strings.Replace(valid, "timeout:", "timout:", 1)))
 	assert.ErrorContains(t, err, "field timout not found")
+}
+
+func TestConfigValidation(t *testing.T) {
+	valid := func() RPCGatewayConfig {
+		return RPCGatewayConfig{
+			Port: "3000",
+			Proxies: []ProxyConfig{{
+				Path:         "validation",
+				Timeout:      "1s",
+				HealthChecks: proxy.HealthCheckConfig{Interval: time.Minute, BlockDiffThreshold: 2},
+				Targets: []proxy.NodeProviderConfig{
+					{Name: "a", Connection: proxy.ConnectionConfig{HTTP: proxy.HTTPConnection{URL: "http://a"}}},
+					{Name: "b", Connection: proxy.ConnectionConfig{HTTP: proxy.HTTPConnection{URL: "http://b"}}},
+				},
+			}},
+		}
+	}
+	require.NoError(t, valid().validate())
+
+	for name, tc := range map[string]struct {
+		mutate func(*RPCGatewayConfig)
+		want   string
+	}{
+		"no port":          {func(c *RPCGatewayConfig) { c.Port = "" }, "port"},
+		"no path":          {func(c *RPCGatewayConfig) { c.Proxies[0].Path = "" }, "path"},
+		"duplicate path":   {func(c *RPCGatewayConfig) { c.Proxies = append(c.Proxies, c.Proxies[0]) }, "duplicate path"},
+		"no timeout":       {func(c *RPCGatewayConfig) { c.Proxies[0].Timeout = "" }, "timeout"},
+		"zero timeout":     {func(c *RPCGatewayConfig) { c.Proxies[0].Timeout = "0s" }, "timeout"},
+		"no interval":      {func(c *RPCGatewayConfig) { c.Proxies[0].HealthChecks.Interval = 0 }, "interval"},
+		"no targets":       {func(c *RPCGatewayConfig) { c.Proxies[0].Targets = nil }, "no targets"},
+		"unnamed target":   {func(c *RPCGatewayConfig) { c.Proxies[0].Targets[0].Name = "" }, "without a name"},
+		"duplicate target": {func(c *RPCGatewayConfig) { c.Proxies[0].Targets[1].Name = "a" }, "duplicate target"},
+		"target sans URL":  {func(c *RPCGatewayConfig) { c.Proxies[0].Targets[0].Connection.HTTP.URL = "" }, "no URL"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := valid()
+			tc.mutate(&c)
+			_, err := NewRPCGateway(c)
+			require.ErrorContains(t, err, tc.want)
+		})
+	}
 }

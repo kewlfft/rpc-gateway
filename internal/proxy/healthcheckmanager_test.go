@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -104,12 +105,62 @@ func TestBlockLagAllowsForAnswerTimeOnFastChains(t *testing.T) {
 // Before a block rate is known, an earlier answer can't be told from lag, so
 // only answers at least as recent as the top block are judged.
 func TestBlockLagFirstCycleJudgesOnlyLaterAnswers(t *testing.T) {
-	hcm := newLagManager(t, 2, "early", "lead", "late")
+	hcm := newLagManager(t, 2, "early", "lead", "peer", "late")
 	report(hcm, "early", 990, t0)
 	report(hcm, "lead", 1000, t0.Add(ms(100)))
+	report(hcm, "peer", 999, t0.Add(ms(150))) // confirms the leader
 	report(hcm, "late", 990, t0.Add(ms(200)))
 	assert.False(t, tainted(hcm, "early"))
 	assert.True(t, tainted(hcm, "late"))
+}
+
+// A provider far ahead of all the others can't be told from one reporting a
+// bogus block: with nobody confirming it, it is not the reference, so it
+// can't taint the rest of the path. It isn't tainted either.
+func TestBlockLagIgnoresUnconfirmedLeader(t *testing.T) {
+	hcm := newLagManager(t, 2, "a", "b", "bogus", "behind")
+	report(hcm, "bogus", 5000, t0)
+	report(hcm, "a", 1000, t0.Add(ms(10)))
+	report(hcm, "b", 999, t0.Add(ms(20)))
+	report(hcm, "behind", 990, t0.Add(ms(30)))
+	assert.False(t, tainted(hcm, "a"))
+	assert.False(t, tainted(hcm, "b"))
+	assert.False(t, tainted(hcm, "bogus"))
+	assert.True(t, tainted(hcm, "behind"), "still judged against the confirmed top (a)")
+}
+
+// A leader within the threshold of another provider is confirmed and stays
+// the reference: being a block ahead is normal and preferred.
+func TestBlockLagConfirmedLeaderIsTheReference(t *testing.T) {
+	hcm := newLagManager(t, 2, "lead", "near", "lag")
+	report(hcm, "lead", 1001, t0)
+	report(hcm, "near", 999, t0.Add(ms(10))) // 2 behind: confirms
+	report(hcm, "lag", 998, t0.Add(ms(20)))  // 3 behind the leader, 1 behind near
+	assert.False(t, tainted(hcm, "lead"))
+	assert.False(t, tainted(hcm, "near"))
+	assert.True(t, tainted(hcm, "lag"))
+}
+
+// A provider's HTTP and WebSocket endpoints don't confirm each other.
+func TestBlockLagLeaderNotConfirmedByItsOwnEndpoints(t *testing.T) {
+	config := createConfig()
+	config.Path = t.Name()
+	config.Logger = quietLogger
+	config.Targets = []NodeProviderConfig{
+		{Name: "bogus", Connection: ConnectionConfig{HTTP: HTTPConnection{URL: "http://x"}, WebSocket: WebSocketConnection{URL: "ws://x"}}},
+		httpTarget("a", "http://a"), httpTarget("b", "http://b"),
+	}
+	hcm, err := NewHealthCheckManager(config)
+	require.NoError(t, err)
+	t.Cleanup(hcm.Stop)
+
+	hcm.GetHealthChecker("bogus", "http").setBlockNumber(5000, t0)
+	hcm.GetHealthChecker("bogus", "websocket").setBlockNumber(5000, t0)
+	hcm.GetHealthChecker("a", "http").setBlockNumber(1000, t0.Add(ms(10)))
+	hcm.GetHealthChecker("b", "http").setBlockNumber(1000, t0.Add(ms(20)))
+	hcm.checkBlockLag(t0.Add(ms(20)))
+	assert.False(t, tainted(hcm, "a"))
+	assert.False(t, tainted(hcm, "b"))
 }
 
 // Samples from earlier cycles (or of endpoints that skip checks while
@@ -438,6 +489,47 @@ func TestChainIDFetchedOnceAndOnRecovery(t *testing.T) {
 	assert.Equal(t, int32(2), chainCalls.Load(), "re-read on recovery")
 }
 
+// A one-off wrong chain ID answer must not exclude the endpoint (or stop a
+// two-provider path) until a restart: while endpoints disagree, the chain ID
+// is read again on each check.
+func TestWrongChainIDAnswerCorrectsItself(t *testing.T) {
+	ups := map[string]*evmUpstream{
+		"a":      newEVMUpstream(t, 1000, 1),
+		"b":      newEVMUpstream(t, 1000, 1),
+		"glitch": newEVMUpstream(t, 1000, 56),
+	}
+	hcm := newUpstreamManager(t, ups)
+	check := func() {
+		for _, n := range []string{"a", "b", "glitch"} {
+			hcm.GetHealthChecker(n, "http").CheckAndSetHealth()
+		}
+	}
+	check()
+	glitch := hcm.GetHealthChecker("glitch", "http")
+	require.False(t, glitch.IsHealthy(), "excluded by the majority")
+	require.False(t, glitch.IsTainted())
+
+	ups["glitch"].chainID.Store(1)
+	beforeA, beforeGlitch := ups["a"].requests.Load(), ups["glitch"].requests.Load()
+	check()
+	assert.True(t, glitch.IsHealthy(), "back once it reports the path's chain ID")
+	assert.Equal(t, ups["a"].requests.Load()-beforeA+1, ups["glitch"].requests.Load()-beforeGlitch,
+		"only the endpoint in the minority re-reads its chain ID")
+
+	// Two providers, no majority: both re-read until they agree
+	ups2 := map[string]*evmUpstream{"x": newEVMUpstream(t, 1000, 1), "y": newEVMUpstream(t, 1000, 56)}
+	hcm2 := newUpstreamManager(t, ups2)
+	check2 := func() {
+		hcm2.GetHealthChecker("x", "http").CheckAndSetHealth()
+		hcm2.GetHealthChecker("y", "http").CheckAndSetHealth()
+	}
+	check2()
+	require.True(t, hcm2.ChainConflict())
+	ups2["y"].chainID.Store(1)
+	check2()
+	assert.False(t, hcm2.ChainConflict())
+}
+
 // Without a configured chain ID, a tie can't tell which side is wrong:
 // nobody is tainted for the chain (the block gate still applies).
 func TestChainIDTieJudgesNobody(t *testing.T) {
@@ -498,4 +590,53 @@ func TestLaggingEndpointStaysOutOnRecheck(t *testing.T) {
 			assert.False(t, lag.IsTainted())
 		})
 	}
+}
+
+// The set-aside leader is reported once, not on every cycle, and the first
+// answer of an ordinary cycle (unconfirmed for a moment) is not reported.
+func TestUnconfirmedLeaderIsLoggedOnce(t *testing.T) {
+	var logs bytes.Buffer
+	warnings := func() int { return strings.Count(logs.String(), "not used as the reference") }
+	hcm := newLagManager(t, 2, "a", "b", "bogus")
+	hcm.logger = slog.New(slog.NewTextHandler(&logs, nil))
+
+	for cycle := range 3 { // in step: nothing to report
+		at := t0.Add(time.Duration(cycle) * time.Minute)
+		for i, n := range []string{"bogus", "a", "b"} {
+			report(hcm, n, 1000+uint64(cycle)*5, at.Add(ms(10*i)))
+		}
+	}
+	assert.Zero(t, warnings())
+
+	for cycle := 3; cycle < 6; cycle++ { // bogus runs ahead, answering first or last
+		at := t0.Add(time.Duration(cycle) * time.Minute)
+		order := []string{"bogus", "a", "b"}
+		if cycle == 4 {
+			order = []string{"a", "b", "bogus"}
+		}
+		for i, n := range order {
+			block := 1000 + uint64(cycle)*5
+			if n == "bogus" {
+				block += 4000
+			}
+			report(hcm, n, block, at.Add(ms(10*i)))
+		}
+	}
+	assert.Equal(t, 1, warnings(), logs.String())
+	assert.False(t, tainted(hcm, "a") || tainted(hcm, "b") || tainted(hcm, "bogus"))
+
+	at := t0.Add(6 * time.Minute) // back in line, then ahead again: reported again
+	for i, n := range []string{"a", "b", "bogus"} {
+		report(hcm, n, 1030, at.Add(ms(10*i)))
+	}
+	assert.Contains(t, logs.String(), "back in line")
+	at = t0.Add(7 * time.Minute)
+	for i, n := range []string{"a", "b", "bogus"} {
+		block := uint64(1035)
+		if n == "bogus" {
+			block = 9000
+		}
+		report(hcm, n, block, at.Add(ms(10*i)))
+	}
+	assert.Equal(t, 2, warnings())
 }

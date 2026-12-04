@@ -31,6 +31,10 @@ func CreateOptimizedHTTPClient(key string, timeout time.Duration) *http.Client {
 
 	client := &http.Client{
 		Timeout: timeout,
+		// Live requests don't follow redirects (a 3xx is a provider failure), so
+		// health checks must not either, or a redirecting provider would pass
+		// every check and fail every request
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		Transport: &http.Transport{
 			MaxIdleConns:          512,
 			MaxIdleConnsPerHost:   64,
