@@ -657,3 +657,31 @@ func TestSolanaWebSocketCheckUsesSubscriptionsOnly(t *testing.T) {
 	assert.Zero(t, other.Load(), "no non-subscription method sent")
 	assert.Empty(t, hc.Network())
 }
+
+// A rate-limit error in a 200 response gets the probed rate-limit taint, as a
+// 429 does, on the block-number check and on the eth_call probe alike.
+func TestHealthCheckRPCRateLimitGetsProbeTaint(t *testing.T) {
+	const limited = `{"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"daily request count exceeded, request rate limited"}}`
+	for _, method := range []string{"eth_blockNumber", "eth_call"} {
+		t.Run(method, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				if strings.Contains(string(body), method) {
+					_, _ = w.Write([]byte(limited))
+					return
+				}
+				r.Body = io.NopCloser(bytes.NewReader(body))
+				mockEVMHealthRPC(w, r)
+			}))
+			t.Cleanup(srv.Close)
+			hc := newCountingChecker(t, srv.URL)
+			for range 2 { // eth_call runs on every second check
+				hc.CheckAndSetHealth()
+			}
+			require.True(t, hc.IsTainted())
+			hc.mu.Lock()
+			defer hc.mu.Unlock()
+			assert.True(t, hc.taint.cfg.Probe, "rate-limit taint")
+		})
+	}
+}

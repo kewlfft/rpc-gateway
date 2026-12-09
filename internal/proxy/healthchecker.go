@@ -1,7 +1,6 @@
 package proxy
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"encoding/json/jsontext"
@@ -11,7 +10,6 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -43,15 +41,9 @@ func (h *HealthChecker) makeJSONRPCCall[P any](ctx context.Context, method strin
 		return nil, fmt.Errorf("failed to encode request: %w", err)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, h.config.URL, bytes.NewReader(bodyData))
+	req, err := newPost(ctx, h.config.URL, string(bodyData), h.config.Headers)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", userAgent)
-
-	for key, value := range h.config.Headers {
-		req.Header.Set(key, value)
 	}
 
 	resp, err := h.httpClient.Do(req)
@@ -67,6 +59,9 @@ func (h *HealthChecker) makeJSONRPCCall[P any](ctx context.Context, method strin
 	var out JSONRPCResponse
 	if err := jsonv2.UnmarshalRead(resp.Body, &out); err != nil {
 		return nil, fmt.Errorf("failed to decode response: %w", err)
+	}
+	if out.Error.rateLimited() {
+		return nil, fmt.Errorf("RPC error: %s: %w", out.Error.Message, &rateLimitedError{})
 	}
 	if out.Error != nil {
 		return nil, fmt.Errorf("RPC error: %s", out.Error.Message)
@@ -457,16 +452,9 @@ func (h *HealthChecker) checkBlockNumber(ctx context.Context, withNetwork bool) 
 
 		// Latest block header only: getnowblock returns the whole block with
 		// its transactions (~275 KB), slow enough to time out over long paths
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, appendPath(h.config.URL, "/wallet/getblock"), strings.NewReader(`{"detail":false}`))
+		req, err := newPost(ctx, appendPath(h.config.URL, "/wallet/getblock"), `{"detail":false}`, h.config.Headers)
 		if err != nil {
 			return sample, fmt.Errorf("failed to create request: %w", err)
-		}
-
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("User-Agent", userAgent)
-		// Add custom headers if configured
-		for key, value := range h.config.Headers {
-			req.Header.Set(key, value)
 		}
 
 		// Send the request
@@ -528,14 +516,9 @@ func (h *HealthChecker) checkBlockNumber(ctx context.Context, withNetwork bool) 
 // tronGenesisHash returns the hash of block 0, which tells Tron mainnet from
 // its testnets (Nile, Shasta).
 func (h *HealthChecker) tronGenesisHash(ctx context.Context) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, appendPath(h.config.URL, "/wallet/getblockbynum"), strings.NewReader(`{"num":0}`))
+	req, err := newPost(ctx, appendPath(h.config.URL, "/wallet/getblockbynum"), `{"num":0}`, h.config.Headers)
 	if err != nil {
 		return "", fmt.Errorf("failed to create request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", userAgent)
-	for key, value := range h.config.Headers {
-		req.Header.Set(key, value)
 	}
 	resp, err := h.httpClient.Do(req)
 	if err != nil {
@@ -875,7 +858,7 @@ func (h *HealthChecker) expireTaint(cfg TaintConfig, gen uint64) {
 	h.logRemoved()
 }
 
-// TaintRateLimited taints after an HTTP 429; wait is the provider's hint (0 if none).
+// TaintRateLimited taints after an HTTP 429 or a rate-limit JSON-RPC error; wait is the provider's hint (0 if none).
 func (h *HealthChecker) TaintRateLimited(wait time.Duration) {
 	cfg := rateLimitTaintConfig
 	cfg.Wait = wait

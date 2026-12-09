@@ -180,18 +180,20 @@ func appendPath(base, path string) string {
 	return out
 }
 
-// copyResponse copies headers, status code, and body from the source response to the target response writer.
+// copyResponse copies headers, status code, and body from the source response to the target response writer:
+// head, the part of the body already read, then the rest of it.
 // An error is the provider's if resp.Body recorded one (see stallTimeoutReader), else the client's.
-func (p *Proxy) copyResponse(w http.ResponseWriter, resp *http.Response) error {
+func (p *Proxy) copyResponse(w http.ResponseWriter, resp *http.Response, head, buf []byte) error {
 	maps.Copy(w.Header(), withoutHopByHop(resp.Header))
 	w.WriteHeader(resp.StatusCode)
+	if _, err := w.Write(head); err != nil {
+		return err
+	}
 
-	// Stream the response body directly. The body wrapper hides WriterTo, so give
-	// io.CopyBuffer a pooled buffer for writers without ReadFrom (http.response has
+	// Stream the rest of the body directly. The body wrapper hides WriterTo, so give
+	// io.CopyBuffer a buffer for writers without ReadFrom (http.response has
 	// ReadFrom and streams through its own bufio buffer instead).
-	buf := copyBufPool.Get().(*[]byte) //nolint:forcetypeassert // the pool only holds *[]byte
-	defer copyBufPool.Put(buf)
-	_, err := io.CopyBuffer(w, resp.Body, *buf)
+	_, err := io.CopyBuffer(w, resp.Body, buf)
 	return err
 }
 
@@ -213,7 +215,8 @@ const suspectTaintThreshold = 3
 
 // requestState tracks one client request across the providers it is tried on.
 type requestState struct {
-	suspect int // timeouts and 5xx so far: may be caused by the request itself
+	suspect int    // timeouts and 5xx so far: may be caused by the request itself
+	seen    uint32 // the provider's suspectFailures when the current attempt started
 }
 
 // handleProviderFailure taints the failed provider and logs the failure.
@@ -221,7 +224,9 @@ type requestState struct {
 // heavy trace or eth_call that is slow everywhere. Only the first one of a
 // request counts against a provider, and the provider is tainted once
 // suspectTaintThreshold requests in a row have failed on it that way, so
-// expensive requests can't take healthy providers out.
+// expensive requests can't take healthy providers out. The count moves only
+// from the attempt's snapshot of it, so failures of overlapping requests
+// count once, and a success during the attempt usually voids its failure.
 // Connection errors say something about the provider and always taint.
 func (p *Proxy) handleProviderFailure(target *NodeProvider, r *http.Request, rs *requestState, suspect bool, start time.Time, statusCode int, err error) {
 	name := target.Name()
@@ -235,7 +240,7 @@ func (p *Proxy) handleProviderFailure(target *NodeProvider, r *http.Request, rs 
 		switch {
 		case !suspect:
 			hc.TaintHTTP()
-		case rs.suspect == 1 && hc.suspectFailures.Add(1) >= suspectTaintThreshold:
+		case rs.suspect == 1 && hc.suspectFailures.CompareAndSwap(rs.seen, rs.seen+1) && rs.seen+1 >= suspectTaintThreshold:
 			hc.suspectFailures.Store(0)
 			hc.TaintHTTP()
 		}
@@ -274,6 +279,10 @@ var errUpstreamTimeout = errors.New("upstream timeout")
 
 var copyBufPool = sync.Pool{New: func() any { return new(make([]byte, 32<<10)) }}
 
+// maxReadAheadBody caps the response bodies read ahead to look for a
+// rate-limit error (see forwardRequest); such errors are a few hundred bytes.
+const maxReadAheadBody = 1024
+
 // stallTimeoutReader arms the timer for the duration of each Read only, so time
 // spent writing to a slow client is never counted against the provider.
 //
@@ -310,6 +319,9 @@ const (
 // If last is set, a client-error response is returned to the client instead of failing over.
 func (p *Proxy) forwardRequest(w http.ResponseWriter, r *http.Request, rs *requestState, header http.Header, body []byte, start time.Time, target *NodeProvider, urlPath string, last bool) forwardResult {
 	name := target.Name()
+	if hc := target.httpChecker; hc != nil {
+		rs.seen = hc.suspectFailures.Load()
+	}
 
 	// Detached from r.Context(), so a client cancel never looks like a provider failure.
 	// One timer enforces p.timeout twice: first until the response headers arrive,
@@ -403,7 +415,7 @@ func (p *Proxy) forwardRequest(w http.ResponseWriter, r *http.Request, rs *reque
 			"method", r.Method,
 			"url", urlPath)
 		if resp.StatusCode == http.StatusTooManyRequests {
-			if hc := target.HealthChecker("http"); hc != nil {
+			if hc := target.httpChecker; hc != nil {
 				hc.TaintRateLimited(retryAfter(resp.Header)) // handleProviderFailure's taint is then a no-op
 			}
 		}
@@ -412,12 +424,36 @@ func (p *Proxy) forwardRequest(w http.ResponseWriter, r *http.Request, rs *reque
 		return forwardRetry
 	}
 
+	// A small body is read ahead (the read still times out per stallTimeoutReader):
+	// a rate-limit JSON-RPC error in a 2xx is a 429 in all but status. The last
+	// provider's is handed back to the client. A body of unknown length
+	// (chunked) is streamed unread.
+	buf := copyBufPool.Get().(*[]byte) //nolint:forcetypeassert // the pool only holds *[]byte
+	defer copyBufPool.Put(buf)
+	var head []byte
+	if n := resp.ContentLength; n > 0 && n <= maxReadAheadBody && r.Method != http.MethodHead {
+		head = (*buf)[:n]
+		if _, err := io.ReadFull(respBody, head); err != nil {
+			p.handleProviderFailure(target, r, rs, false, start, resp.StatusCode, err)
+			return forwardRetry
+		}
+		if resp.StatusCode < 300 && rateLimitedBody(head, resp.Header.Get("Content-Encoding")) {
+			if hc := target.httpChecker; hc != nil {
+				hc.TaintRateLimited(retryAfter(resp.Header))
+			}
+			if !last {
+				p.handleProviderFailure(target, r, rs, false, start, resp.StatusCode, &rateLimitedError{})
+				return forwardRetry
+			}
+		}
+	}
+
 	// The provider answered: earlier timeouts or 5xx on it were the requests' own
 	if hc := target.httpChecker; hc != nil && hc.suspectFailures.Load() != 0 {
 		hc.suspectFailures.Store(0)
 	}
 
-	if err := p.copyResponse(w, resp); err != nil {
+	if err := p.copyResponse(w, resp, head, *buf); err != nil {
 		// Headers are already sent, so there is no failing over either way
 		if respBody.err == nil {
 			// The write failed: client gone or too slow to read. Not the provider's fault
@@ -493,6 +529,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var header http.Header
 	if !isWebSocket {
 		header = withoutHopByHop(r.Header)
+		// Marks the request idempotent (a nil key is not sent), so the transport
+		// resends it when the provider closes a kept-alive connection as it goes out
+		if _, ok := header["Idempotency-Key"]; !ok {
+			header["Idempotency-Key"] = nil
+		}
 	}
 
 	var rs requestState

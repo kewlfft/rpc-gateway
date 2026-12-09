@@ -1,6 +1,8 @@
 package proxy
 
 import (
+	"bytes"
+	"compress/gzip"
 	"errors"
 	"fmt"
 	"io"
@@ -770,4 +772,140 @@ func TestSuccessResetsSuspectFailures(t *testing.T) {
 		assert.Equal(t, http.StatusOK, postRPC(p, "/", nil).Code)
 	}
 	assert.False(t, p.hcm.GetHealthChecker("p0", "http").IsTainted())
+}
+
+// A rate-limit error in a 200 response is a 429 in all but status: fail over
+// and give the provider the probed rate-limit taint. Other JSON-RPC errors are
+// the request's own answer and pass through, untainted; so does a rate-limit
+// error from the last provider.
+func TestRateLimitErrorInOKResponseFailsOver(t *testing.T) {
+	const ok = `{"jsonrpc":"2.0","id":9,"result":"0x1"}`
+	for _, tc := range []struct {
+		name, body string
+		limited    bool
+	}{
+		{"infura", `{"jsonrpc":"2.0","id":9,"error":{"code":-32005,"message":"daily request count exceeded, request rate limited"}}`, true},
+		{"quicknode", `{"jsonrpc":"2.0","id":9,"error":{"code":-32007,"message":"100/second request limit reached - reduce calls per second or upgrade your account at quicknode.com"}}`, true},
+		{"code 429", `{"jsonrpc":"2.0","id":9,"error":{"code":429,"message":"Your app has exceeded its compute units per second capacity"}}`, true},
+		{"too many", `{"jsonrpc":"2.0","id":9,"error":{"code":-32000,"message":"Too Many Requests"}}`, true},
+		{"revert", `{"jsonrpc":"2.0","id":9,"error":{"code":3,"message":"execution reverted: rate limit exceeded","data":"0x"}}`, false},
+		{"logs range", `{"jsonrpc":"2.0","id":9,"error":{"code":-32005,"message":"query returned more than 10000 results"}}`, false},
+		{"gas", `{"jsonrpc":"2.0","id":9,"error":{"code":-32000,"message":"gas required exceeds allowance (30000000)"}}`, false},
+		{"batch", `[{"jsonrpc":"2.0","id":9,"error":{"code":-32005,"message":"request rate limited"}}]`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			t.Cleanup(a.Close)
+			b := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(ok))
+			}))
+			t.Cleanup(b.Close)
+			p := newTestProxy(t, "", httpTarget("a", a.URL), httpTarget("b", b.URL))
+			hcA := p.hcm.GetHealthChecker("a", "http")
+
+			rr := postRPC(p, "/", nil)
+			assert.Equal(t, http.StatusOK, rr.Code)
+			if !tc.limited {
+				assert.Equal(t, tc.body, rr.Body.String(), "the request's own answer")
+				assert.False(t, hcA.IsTainted())
+				return
+			}
+			assert.Equal(t, ok, rr.Body.String(), "failed over")
+			require.True(t, hcA.IsTainted())
+			hcA.mu.Lock()
+			assert.True(t, hcA.taint.cfg.Probe, "rate-limit taint")
+			hcA.mu.Unlock()
+
+			// The last provider's answer goes back to the client as is
+			only := newTestProxy(t, "", httpTarget("a", a.URL))
+			rr = postRPC(only, "/", nil)
+			assert.Equal(t, tc.body, rr.Body.String())
+		})
+	}
+}
+
+// Overlapping timeouts or 5xx count once: a burst of heavy requests, slow
+// everywhere, says nothing about the provider they all hit first.
+func TestConcurrentSuspectFailuresCountOnce(t *testing.T) {
+	bubble(t, func(t *testing.T) {
+		bad := fakeServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			time.Sleep(50 * time.Millisecond)
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		good := streamingUpstream(t, 0, 0, 1)
+		p := newTimeoutProxy(t, time.Second, bad.URL, good.URL)
+		var wg sync.WaitGroup
+		for range suspectTaintThreshold {
+			wg.Go(func() { assert.Equal(t, http.StatusOK, postRPC(p, "/", nil).Code) })
+		}
+		wg.Wait()
+		assert.False(t, p.hcm.GetHealthChecker("p0", "http").IsTainted())
+	})
+}
+
+// A provider closing a kept-alive connection as a request goes out is not a
+// provider failure: the request is retried on a new connection.
+func TestServerClosedIdleConnectionIsRetriedNotTainted(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if hits.Add(1) == 2 {
+			conn, _, err := http.NewResponseController(w).Hijack()
+			if err == nil {
+				_ = conn.Close()
+			}
+			return
+		}
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":9,"result":"0x1"}`))
+	}))
+	t.Cleanup(srv.Close)
+	p := newTestProxy(t, "", httpTarget("p", srv.URL))
+
+	require.Equal(t, http.StatusOK, postRPC(p, "/", nil).Code)
+	assert.Equal(t, http.StatusOK, postRPC(p, "/", nil).Code, "retried on a new connection")
+	assert.Equal(t, int32(3), hits.Load())
+	assert.False(t, p.hcm.GetHealthChecker("p", "http").IsTainted())
+}
+
+// A HEAD answer has a Content-Length but no body: nothing to read ahead, and
+// no reason to taint.
+func TestHeadRequestDoesNotTaint(t *testing.T) {
+	for _, status := range []int{http.StatusOK, http.StatusMethodNotAllowed} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Length", "40")
+				w.WriteHeader(status)
+			}))
+			t.Cleanup(srv.Close)
+			p := newTestProxy(t, "", httpTarget("p", srv.URL))
+			rr := httptest.NewRecorder()
+			p.ServeHTTP(rr, httptest.NewRequest(http.MethodHead, "/", nil))
+			assert.Equal(t, status, rr.Code)
+			assert.False(t, p.hcm.GetHealthChecker("p", "http").IsTainted())
+		})
+	}
+}
+
+// A gzipped rate-limit error (the client's Accept-Encoding is forwarded) is
+// still recognised, and the client gets the next provider's answer as sent.
+func TestGzippedRateLimitErrorFailsOver(t *testing.T) {
+	var gz bytes.Buffer
+	zw := gzip.NewWriter(&gz)
+	_, _ = zw.Write([]byte(`{"jsonrpc":"2.0","id":9,"error":{"code":-32005,"message":"request rate limited"}}`))
+	_ = zw.Close()
+	a := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Encoding", "gzip")
+		_, _ = w.Write(gz.Bytes())
+	}))
+	t.Cleanup(a.Close)
+	b := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":9,"result":"0x1"}`))
+	}))
+	t.Cleanup(b.Close)
+	p := newTestProxy(t, "", httpTarget("a", a.URL), httpTarget("b", b.URL))
+	rr := postRPC(p, "/", func(r *http.Request) { r.Header.Set("Accept-Encoding", "gzip") })
+	assert.Equal(t, `{"jsonrpc":"2.0","id":9,"result":"0x1"}`, rr.Body.String())
+	assert.True(t, p.hcm.GetHealthChecker("a", "http").IsTainted())
 }

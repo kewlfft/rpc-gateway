@@ -1,9 +1,12 @@
 package proxy
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -26,11 +29,57 @@ func parseHex(s string) (uint64, error) {
 	return strconv.ParseUint(s, 16, 64)
 }
 
-// rateLimitedError is a health check answered with HTTP 429; wait is the
-// provider's Retry-After hint (0 if none).
+// rateLimitedError is a health check answered with HTTP 429, or with a
+// rate-limit JSON-RPC error; wait is the provider's Retry-After hint (0 if none).
 type rateLimitedError struct{ wait time.Duration }
 
-func (e *rateLimitedError) Error() string { return "rate limited: HTTP 429" }
+func (e *rateLimitedError) Error() string { return "rate limited" }
+
+// rateLimited reports whether a JSON-RPC error is the provider's rate limit or
+// quota. A revert reason (code 3) is the contract's own text, whatever it says.
+func (e *JSONRPCError) rateLimited() bool {
+	if e == nil || e.Code == 3 {
+		return false
+	}
+	m := strings.ToLower(e.Message)
+	return e.Code == http.StatusTooManyRequests || (!strings.Contains(m, "revert") &&
+		(strings.Contains(m, "rate limit") || strings.Contains(m, "too many requests") || strings.Contains(m, "request limit reached")))
+}
+
+// rateLimitedBody reports whether a whole response body, gzipped if encoding
+// says so, is a single JSON-RPC rate-limit error (see rateLimited).
+func rateLimitedBody(b []byte, encoding string) bool {
+	if strings.EqualFold(encoding, "gzip") {
+		zr, err := gzip.NewReader(bytes.NewReader(b))
+		if err != nil {
+			return false
+		}
+		if b, err = io.ReadAll(io.LimitReader(zr, 4<<10)); err != nil {
+			return false
+		}
+	}
+	var out struct {
+		Error *JSONRPCError `json:"error"`
+	}
+	return bytes.Contains(b, []byte(`"error"`)) && jsonv2.Unmarshal(b, &out) == nil && out.Error.rateLimited()
+}
+
+// newPost builds a health-check POST with the provider's headers. It is marked
+// idempotent (the nil key is not sent), so the transport resends it when the
+// provider closes a kept-alive connection as it goes out.
+func newPost(ctx context.Context, url, body string, headers map[string]string) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, strings.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", userAgent)
+	req.Header["Idempotency-Key"] = nil
+	for key, value := range headers {
+		req.Header.Set(key, value)
+	}
+	return req, nil
+}
 
 // statusError describes a non-200 health check response.
 func statusError(resp *http.Response) error {
@@ -62,14 +111,9 @@ func performEthCallHealthCheck(ctx context.Context, client *http.Client, url str
 		"jsonrpc": "2.0"
 	}`
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, strings.NewReader(ethCallRaw))
+	req, err := newPost(ctx, url, ethCallRaw, headers)
 	if err != nil {
 		return fmt.Errorf("ethCallHealth: new request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", userAgent)
-	for key, value := range headers {
-		req.Header.Set(key, value)
 	}
 
 	resp, err := client.Do(req)
@@ -85,6 +129,9 @@ func performEthCallHealthCheck(ctx context.Context, client *http.Client, url str
 	var result JSONRPCResponse
 	if err := jsonv2.UnmarshalRead(resp.Body, &result); err != nil {
 		return fmt.Errorf("ethCallHealth: decode: %w", err)
+	}
+	if result.Error.rateLimited() {
+		return fmt.Errorf("ethCallHealth: %s: %w", result.Error.Message, &rateLimitedError{})
 	}
 	if result.Error != nil {
 		return fmt.Errorf("ethCallHealth: rpc error: code=%d message=%s", result.Error.Code, result.Error.Message)
