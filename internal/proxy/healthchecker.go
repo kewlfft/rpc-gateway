@@ -150,12 +150,13 @@ type blockSample struct {
 const minRateSpan = 10 * time.Second
 
 // recordSample stores s, deriving the endpoint's block rate from the previous
-// sample when at least minRateSpan apart (else keeping the previous rate).
+// sample when at least minRateSpan apart and not behind it (else keeping the
+// previous rate: a load-balanced provider may answer from a node a block behind).
 func (h *HealthChecker) recordSample(s blockSample) {
 	if prev := h.sample.Load(); prev != nil {
 		if span := s.at.Sub(prev.at); span >= minRateSpan && s.block >= prev.block {
 			s.rate, s.rateOK = float64(s.block-prev.block)/span.Seconds(), true
-		} else if span < minRateSpan {
+		} else {
 			s.rate, s.rateOK = prev.rate, prev.rateOK
 		}
 	}

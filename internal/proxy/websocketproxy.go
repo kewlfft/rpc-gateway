@@ -25,7 +25,7 @@ type upstreamCloseInfo struct {
 var upgrader = websocket.Upgrader{
 	ReadBufferSize:  bufferSize,
 	WriteBufferSize: bufferSize,
-	CheckOrigin:     func(*http.Request) bool { return true },
+	// CheckOrigin unset: a request from a page of another site is refused
 }
 
 // WebSocketProxy pipes a client WebSocket to a dedicated upstream connection.

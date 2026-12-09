@@ -19,7 +19,6 @@ import (
 )
 
 const (
-	serverWriteTimeout      = 90 * time.Second
 	serverReadTimeout       = 90 * time.Second
 	serverReadHeaderTimeout = 10 * time.Second
 	serverIdleTimeout       = 90 * time.Second
@@ -232,7 +231,7 @@ func NewRPCGateway(config Config) (*RPCGateway, error) {
 		server: &http.Server{
 			Addr:              ":" + config.Port,
 			Handler:           r,
-			WriteTimeout:      serverWriteTimeout,
+			WriteTimeout:      proxy.WriteTimeout,
 			ReadTimeout:       serverReadTimeout,
 			ReadHeaderTimeout: serverReadHeaderTimeout,
 			IdleTimeout:       serverIdleTimeout,

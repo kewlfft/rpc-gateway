@@ -502,6 +502,8 @@ func TestRetryAfterParsing(t *testing.T) {
 	assert.InDelta(t, 30, retryAfter(h).Seconds(), 1.5)
 	h = http.Header{"X-Ratelimit-Reset": {fmt.Sprint(time.Now().Add(20 * time.Second).Unix())}}
 	assert.InDelta(t, 20, retryAfter(h).Seconds(), 1.5)
+	h = http.Header{"X-Ratelimit-Reset": {fmt.Sprint(time.Now().Add(20 * time.Second).UnixMilli())}}
+	assert.InDelta(t, 20, retryAfter(h).Seconds(), 1.5, "milliseconds timestamp")
 }
 
 // rateLimitedUpstream answers 429 (with optional Retry-After) while limited is set,
@@ -908,4 +910,113 @@ func TestGzippedRateLimitErrorFailsOver(t *testing.T) {
 	rr := postRPC(p, "/", func(r *http.Request) { r.Header.Set("Accept-Encoding", "gzip") })
 	assert.Equal(t, `{"jsonrpc":"2.0","id":9,"result":"0x1"}`, rr.Body.String())
 	assert.True(t, p.hcm.GetHealthChecker("a", "http").IsTainted())
+}
+
+// The server's WriteTimeout runs from the request's arrival: a slow answer,
+// or failing over slowly, must still reach the client, not a dropped connection.
+func TestSlowResponseOutlastsServerWriteTimeout(t *testing.T) {
+	slow := func(delay time.Duration) string {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-time.After(delay):
+				_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":9,"result":"0x1"}`))
+			case <-r.Context().Done():
+			}
+		}))
+		t.Cleanup(srv.Close)
+		return srv.URL
+	}
+	post := func(p *Proxy) (int, string) {
+		gw := httptest.NewUnstartedServer(p)
+		gw.Config.WriteTimeout = 300 * time.Millisecond // less than the wait below
+		gw.Start()
+		t.Cleanup(gw.Close)
+		resp, err := http.Post(gw.URL, "application/json", strings.NewReader(`{"jsonrpc":"2.0","id":9,"method":"eth_chainId"}`))
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		return resp.StatusCode, string(body)
+	}
+
+	status, body := post(newTimeoutProxy(t, time.Second, slow(400*time.Millisecond)))
+	assert.Equal(t, http.StatusOK, status)
+	assert.Contains(t, body, "0x1")
+
+	status, body = post(newTimeoutProxy(t, 200*time.Millisecond, slow(time.Second), slow(time.Second)))
+	assert.Equal(t, http.StatusServiceUnavailable, status)
+	assert.Contains(t, body, "All providers failed")
+}
+
+// A WebSocket from a page of another site is refused; one without Origin, as
+// bots send, or from the gateway's own host is not.
+func TestWebSocketRefusesCrossOrigin(t *testing.T) {
+	upstream, _ := wsUpstream(t, false)
+	gw := wsGateway(t, upstream.URL)
+	url := "ws" + strings.TrimPrefix(gw.URL, "http")
+
+	_, resp, err := websocket.DefaultDialer.Dial(url, http.Header{"Origin": {"http://evil.example"}})
+	require.ErrorIs(t, err, websocket.ErrBadHandshake)
+	assert.Equal(t, http.StatusForbidden, resp.StatusCode)
+
+	for _, h := range []http.Header{nil, {"Origin": {gw.URL}}} {
+		c, _, err := websocket.DefaultDialer.Dial(url, h)
+		require.NoError(t, err)
+		_ = c.Close()
+	}
+}
+
+// Credentials are the provider config's: the client's Authorization and
+// Cookie never reach a provider, nor replace a provider URL's own.
+func TestClientCredentialsAreNotForwarded(t *testing.T) {
+	var got http.Header
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Clone()
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":9,"result":"0x1"}`))
+	}))
+	t.Cleanup(srv.Close)
+	creds := func(r *http.Request) {
+		r.Header.Set("Authorization", "Bearer client")
+		r.Header.Set("Cookie", "a=b")
+	}
+
+	p := newTestProxy(t, "", httpTarget("p", srv.URL))
+	require.Equal(t, http.StatusOK, postRPC(p, "/", creds).Code)
+	assert.Empty(t, got.Get("Authorization"))
+	assert.Empty(t, got.Get("Cookie"))
+
+	p = newTestProxy(t, "", httpTarget("p", strings.Replace(srv.URL, "://", "://user:pass@", 1)))
+	require.Equal(t, http.StatusOK, postRPC(p, "/", creds).Code)
+	r := &http.Request{Header: got}
+	user, pass, ok := r.BasicAuth()
+	assert.True(t, ok)
+	assert.Equal(t, "user:pass", user+":"+pass)
+}
+
+// A request rejected as the client's own mistake and then failing elsewhere
+// keeps the client-error status, not a generic 503.
+func TestClientErrorStatusSurvivesLaterFailure(t *testing.T) {
+	status := func(code int) string {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(code) }))
+		t.Cleanup(srv.Close)
+		return srv.URL
+	}
+	p := newTestProxy(t, "", httpTarget("a", status(http.StatusBadRequest)), httpTarget("b", status(http.StatusBadGateway)))
+	rr := postRPC(p, "/", nil)
+	assert.Equal(t, http.StatusBadRequest, rr.Code)
+	assert.Contains(t, rr.Body.String(), "rejected by a provider (HTTP 400)")
+}
+
+// On Tron the client's path is forwarded: a 404 is a mistyped path, the
+// client's own, and taints nobody.
+func TestTron404IsAClientError(t *testing.T) {
+	notFound := func() string {
+		srv := httptest.NewServer(http.NotFoundHandler())
+		t.Cleanup(srv.Close)
+		return srv.URL
+	}
+	p := newTestProxy(t, "tron", httpTarget("a", notFound()), httpTarget("b", notFound()))
+	assert.Equal(t, http.StatusNotFound, postRPC(p, "/wallet/nosuchcall", nil).Code)
+	assert.False(t, p.hcm.GetHealthChecker("a", "http").IsTainted())
+	assert.False(t, p.hcm.GetHealthChecker("b", "http").IsTainted())
 }

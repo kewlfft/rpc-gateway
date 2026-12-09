@@ -685,3 +685,16 @@ func TestHealthCheckRPCRateLimitGetsProbeTaint(t *testing.T) {
 		})
 	}
 }
+
+// A block number going backwards (a load-balanced provider) keeps the
+// endpoint's measured rate, so the lag gate can still judge against it.
+func TestBackwardsBlockKeepsRate(t *testing.T) {
+	hc := newCountingChecker(t, "http://unused")
+	t0 := time.Now()
+	hc.setBlockNumber(100, t0)
+	hc.setBlockNumber(110, t0.Add(10*time.Second))
+	hc.setBlockNumber(109, t0.Add(20*time.Second))
+	s := hc.sample.Load()
+	assert.True(t, s.rateOK)
+	assert.InDelta(t, 1.0, s.rate, 1e-9)
+}

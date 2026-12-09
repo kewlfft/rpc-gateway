@@ -49,6 +49,10 @@ func CreateOptimizedHTTPClient(key string, timeout time.Duration) *http.Client {
 			ResponseHeaderTimeout: timeout,
 			DisableCompression:    true, // forward gzip as-is instead of auto-decompressing
 			ForceAttemptHTTP2:     true,
+			// Ping an HTTP/2 connection idle for timeout and drop it if the ping goes
+			// unanswered (15 s default): without this a connection dead after a
+			// network blip is reused forever
+			HTTP2: &http.HTTP2Config{SendPingTimeout: timeout},
 			TLSClientConfig: &tls.Config{
 				ClientSessionCache: tlsSessionCache,
 			},

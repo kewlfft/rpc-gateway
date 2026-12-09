@@ -467,7 +467,8 @@ func main() {
 
 	fmt.Printf("config: %s\nurls: %d  timeout: %s  concurrency: %d\n%s\n", cfgPath, len(urls), timeout, *concurrency, probesHelp)
 
-	client := &http.Client{Timeout: *timeout}
+	// No redirects, as the gateway: a 3xx is a failing URL
+	client := &http.Client{Timeout: *timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	sem := make(chan struct{}, *concurrency)
 	results := make([]result, len(urls))
 	var wg sync.WaitGroup

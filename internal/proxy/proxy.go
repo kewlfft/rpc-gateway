@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -126,8 +127,11 @@ func withoutHopByHop(h http.Header) http.Header {
 
 // isClientError reports whether an upstream status most likely reflects a bad
 // request rather than a bad provider. Such responses fail over without tainting.
-func isClientError(status int) bool {
+// On Tron the client's path is forwarded, so a 404 is a mistyped path.
+func (p *Proxy) isClientError(status int) bool {
 	switch status {
+	case http.StatusNotFound:
+		return p.chainType == "tron"
 	case http.StatusBadRequest, http.StatusMethodNotAllowed, http.StatusRequestEntityTooLarge,
 		http.StatusRequestURITooLong, http.StatusUnsupportedMediaType,
 		http.StatusUnprocessableEntity, http.StatusRequestHeaderFieldsTooLarge:
@@ -149,6 +153,9 @@ func retryAfter(h http.Header) time.Duration {
 		}
 	}
 	if secs, err := strconv.ParseInt(h.Get("X-Ratelimit-Reset"), 10, 64); err == nil && secs > 0 {
+		if secs > 1e11 { // Unix timestamp in milliseconds
+			secs /= 1000
+		}
 		if secs > 1e9 { // Unix timestamp
 			return time.Until(time.Unix(secs, 0))
 		}
@@ -184,6 +191,7 @@ func appendPath(base, path string) string {
 // head, the part of the body already read, then the rest of it.
 // An error is the provider's if resp.Body recorded one (see stallTimeoutReader), else the client's.
 func (p *Proxy) copyResponse(w http.ResponseWriter, resp *http.Response, head, buf []byte) error {
+	restartWriteTimeout(w)
 	maps.Copy(w.Header(), withoutHopByHop(resp.Header))
 	w.WriteHeader(resp.StatusCode)
 	if _, err := w.Write(head); err != nil {
@@ -215,8 +223,9 @@ const suspectTaintThreshold = 3
 
 // requestState tracks one client request across the providers it is tried on.
 type requestState struct {
-	suspect int    // timeouts and 5xx so far: may be caused by the request itself
-	seen    uint32 // the provider's suspectFailures when the current attempt started
+	suspect   int    // timeouts and 5xx so far: may be caused by the request itself
+	seen      uint32 // the provider's suspectFailures when the current attempt started
+	clientErr int    // status of a provider's client-error answer, if any: the request's own mistake
 }
 
 // handleProviderFailure taints the failed provider and logs the failure.
@@ -276,6 +285,15 @@ func (p *Proxy) logSuccessfulRequest(r *http.Request, name string, status int, s
 // errUpstreamTimeout is the cancel cause when a provider exceeds the timeout,
 // either waiting for response headers or within a single body read.
 var errUpstreamTimeout = errors.New("upstream timeout")
+
+// WriteTimeout is the gateway server's write timeout. The server counts it
+// from the request's arrival; restartWriteTimeout counts it again from the
+// response, so waiting on providers or failing over doesn't eat it.
+const WriteTimeout = 90 * time.Second
+
+func restartWriteTimeout(w http.ResponseWriter) {
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(WriteTimeout))
+}
 
 var copyBufPool = sync.Pool{New: func() any { return new(make([]byte, 32<<10)) }}
 
@@ -398,7 +416,8 @@ func (p *Proxy) forwardRequest(w http.ResponseWriter, r *http.Request, rs *reque
 
 	// A bad request (e.g. a GET, malformed JSON) gets the same answer from every
 	// provider: try the next one without tainting, and hand the last answer back.
-	if isClientError(resp.StatusCode) && !last {
+	if p.isClientError(resp.StatusCode) && !last {
+		rs.clientErr = resp.StatusCode
 		p.logger.Debug("provider rejected request as client error, trying next",
 			"provider", name,
 			"status", resp.StatusCode,
@@ -408,7 +427,7 @@ func (p *Proxy) forwardRequest(w http.ResponseWriter, r *http.Request, rs *reque
 	}
 
 	// Check for non-2xx status codes
-	if p.HasNodeProviderFailed(resp.StatusCode) && !isClientError(resp.StatusCode) {
+	if p.HasNodeProviderFailed(resp.StatusCode) && !p.isClientError(resp.StatusCode) {
 		p.logger.Error("Provider returned error status",
 			"provider", name,
 			"status", resp.StatusCode,
@@ -534,6 +553,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if _, ok := header["Idempotency-Key"]; !ok {
 			header["Idempotency-Key"] = nil
 		}
+		// Credentials are the provider config's, never the client's
+		delete(header, "Authorization")
+		delete(header, "Cookie")
 	}
 
 	var rs requestState
@@ -585,8 +607,13 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	restartWriteTimeout(w)
 	providerDetails := p.collectProviderDetails(connType)
-	rpcerrors.WriteJSONRPCError(w, r, fmt.Sprintf("All providers failed for chain %s", p.hcm.path), http.StatusServiceUnavailable, bodyBytes, providerDetails...)
+	msg := fmt.Sprintf("All providers failed for chain %s", p.hcm.path)
+	if rs.clientErr != 0 {
+		msg = fmt.Sprintf("Request rejected by a provider (HTTP %d); other providers failed for chain %s", rs.clientErr, p.hcm.path)
+	}
+	rpcerrors.WriteJSONRPCError(w, r, msg, cmp.Or(rs.clientErr, http.StatusServiceUnavailable), bodyBytes, providerDetails...)
 }
 
 // MaxRequestBodySize caps HTTP request bodies (16 MiB: far above blob transactions
