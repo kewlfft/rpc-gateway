@@ -106,14 +106,11 @@ func TestHealthCheckerTaint(t *testing.T) {
 		defer cancel()
 		go checker.Start(ctx)
 
-		t.Logf("Test started at %v", time.Now())
-
 		// Test initial state
 		assert.False(t, checker.IsTainted(), "should not be tainted initially")
 
 		// Taint the checker with a short wait time
 		waitTime := time.Millisecond * 200
-		t.Logf("Applying first taint at %v with wait time %v", time.Now(), waitTime)
 		checker.Taint(TaintConfig{
 			InitialWaitTime:   waitTime,
 			MaxWaitTime:       time.Second,
@@ -125,15 +122,12 @@ func TestHealthCheckerTaint(t *testing.T) {
 		assert.True(t, checker.IsTainted(), "should be tainted after taint call")
 
 		// Wait for taint to be removed with a buffer
-		t.Logf("Waiting for first taint removal at %v", time.Now())
 		time.Sleep(waitTime + time.Millisecond*100)
-		t.Logf("Checking taint state at %v", time.Now())
 
 		// Verify taint is removed
 		assert.False(t, checker.IsTainted(), "taint should be removed after wait time")
 
 		// Test exponential backoff
-		t.Logf("Applying second taint at %v", time.Now())
 		checker.Taint(TaintConfig{
 			InitialWaitTime:   waitTime,
 			MaxWaitTime:       time.Second,
@@ -145,15 +139,12 @@ func TestHealthCheckerTaint(t *testing.T) {
 		assert.True(t, checker.IsTainted(), "should be tainted after second taint call")
 
 		// Wait for taint to be removed
-		t.Logf("Waiting for second taint removal at %v", time.Now())
 		time.Sleep(waitTime + time.Millisecond*100)
-		t.Logf("Checking taint state at %v", time.Now())
 
 		// Verify taint is removed
 		assert.False(t, checker.IsTainted(), "taint should be removed after wait time")
 
 		// Test max wait time
-		t.Logf("Applying third taint at %v with max wait time 300ms", time.Now())
 		checker.Taint(TaintConfig{
 			InitialWaitTime:   waitTime,
 			MaxWaitTime:       time.Millisecond * 300,
@@ -165,9 +156,7 @@ func TestHealthCheckerTaint(t *testing.T) {
 		assert.True(t, checker.IsTainted(), "should be tainted after third taint call")
 
 		// Wait for taint to be removed
-		t.Logf("Waiting for third taint removal at %v", time.Now())
 		time.Sleep(waitTime + time.Millisecond*100)
-		t.Logf("Checking final taint state at %v", time.Now())
 
 		// Verify taint is removed
 		assert.False(t, checker.IsTainted(), "taint should be removed after wait time")

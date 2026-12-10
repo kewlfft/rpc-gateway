@@ -54,8 +54,16 @@ func httpTarget(name, url string) NodeProviderConfig {
 }
 
 func postRPC(p *Proxy, path string, mutate func(*http.Request)) *httptest.ResponseRecorder {
-	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"jsonrpc":"2.0","id":9,"method":"eth_chainId"}`))
-	req.Header.Set("Content-Type", "application/json")
+	return postBody(p, path, []byte(`{"jsonrpc":"2.0","id":9,"method":"eth_chainId"}`), func(req *http.Request) {
+		req.Header.Set("Content-Type", "application/json")
+		if mutate != nil {
+			mutate(req)
+		}
+	})
+}
+
+func postBody(p *Proxy, path string, body []byte, mutate func(*http.Request)) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
 	if mutate != nil {
 		mutate(req)
 	}
