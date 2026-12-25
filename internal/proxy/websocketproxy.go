@@ -176,9 +176,12 @@ func (p *WebSocketProxy) serve(w http.ResponseWriter, r *http.Request, targetCon
 				return
 			case <-ticker.C:
 			}
-			deadline := time.Now().Add(p.timeout)
-			for _, c := range []*websocket.Conn{clientConn, targetConn} {
-				err := c.WriteControl(websocket.PingMessage, nil, deadline)
+			for _, c := range []*websocket.Conn{targetConn, clientConn} {
+				wait := p.timeout
+				if c == clientConn {
+					wait = max(wait, p.pingInterval) // it may pause reading a busy subscription
+				}
+				err := c.WriteControl(websocket.PingMessage, nil, time.Now().Add(wait))
 				if errors.Is(err, websocket.ErrCloseSent) {
 					return // closing: the pipes end the session
 				}

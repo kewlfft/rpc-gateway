@@ -1462,3 +1462,16 @@ func TestWebPageFailsOver(t *testing.T) {
 		})
 	}
 }
+
+// With every provider tainted, one that failed a health check is tried after
+// those that live requests tainted, so a dead one doesn't delay each request.
+func TestLastResortTriesFailedChecksLast(t *testing.T) {
+	bubble(t, func(t *testing.T) {
+		p := newTimeoutProxy(t, time.Second, streamingUpstream(t, 5*time.Second, 0, 1).URL, streamingUpstream(t, 0, 0, 1).URL)
+		p.targets[0].httpChecker.TaintHealthCheck()
+		p.targets[1].httpChecker.TaintHTTP()
+		start := time.Now()
+		assert.Equal(t, http.StatusOK, postRPC(p, "/", nil).Code)
+		assert.Zero(t, time.Since(start))
+	})
+}

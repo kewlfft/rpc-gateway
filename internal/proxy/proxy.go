@@ -773,11 +773,16 @@ func (p *Proxy) getHealthyProviders(connType string) *[]*NodeProvider {
 }
 
 // appendLastResortProviders appends the providers not in dst that have a health
-// checker for connType and are on the path's chain, tainted or not.
+// checker for connType and are on the path's chain, tainted or not. Those that
+// failed a health check come last: a live request may have tainted the others
+// through no fault of theirs (a heavy trace cut short on every provider).
 func (p *Proxy) appendLastResortProviders(dst []*NodeProvider, connType string) []*NodeProvider {
-	for _, target := range p.targets {
-		if hc := target.HealthChecker(connType); hc != nil && !hc.wrongChain.Load() && !slices.Contains(dst, target) {
-			dst = append(dst, target)
+	for _, all := range []bool{false, true} {
+		for _, target := range p.targets {
+			if hc := target.HealthChecker(connType); hc != nil && !hc.wrongChain.Load() &&
+				(all || !hc.awaitsRecheck()) && !slices.Contains(dst, target) {
+				dst = append(dst, target)
+			}
 		}
 	}
 	return dst

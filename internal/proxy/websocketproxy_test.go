@@ -280,3 +280,34 @@ func TestWebSocketBlockedClientSessionEnds(t *testing.T) {
 		})
 	}
 }
+
+// A client that pauses reading for longer than the timeout, with data blocked
+// towards it, keeps its session.
+func TestWebSocketClientMayPause(t *testing.T) {
+	t.Parallel()
+	const size = 64 << 20 // more than the sockets' buffers hold
+	upgrader := websocket.Upgrader{}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if conn, err := upgrader.Upgrade(w, r, nil); err == nil {
+			_ = conn.WriteMessage(websocket.BinaryMessage, make([]byte, size))
+			_, _, _ = conn.ReadMessage()
+			_ = conn.Close()
+		}
+	}))
+	t.Cleanup(upstream.Close)
+	p := NewWebSocketProxy("ws"+strings.TrimPrefix(upstream.URL, "http"), 100*time.Millisecond, quietLogger)
+	p.pingInterval = time.Second
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if target, err := p.createNewConnection(); err == nil {
+			p.serve(w, r, target)
+		}
+	}))
+	t.Cleanup(gw.Close)
+	client, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(gw.URL, "http"), nil)
+	require.NoError(t, err)
+	defer client.Close()
+	time.Sleep(p.pingInterval + 5*p.timeout) // a ping comes due meanwhile
+	_, msg, err := client.ReadMessage()
+	require.NoError(t, err)
+	assert.Len(t, msg, size)
+}
