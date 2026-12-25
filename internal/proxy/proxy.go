@@ -231,10 +231,10 @@ const suspectTaintThreshold = 3
 
 // requestState tracks one client request across the providers it is tried on.
 type requestState struct {
-	suspect   int    // timeouts and 5xx so far: may be caused by the request itself
-	seen      uint32 // the provider's suspectFailures when the current attempt started
-	clientErr int    // status of a provider's client-error answer, if any: the request's own mistake
-	refused   int    // providers that refused it; see isRefusal
+	suspect   int             // timeouts and 5xx so far: may be caused by the request itself
+	seen      uint32          // the provider's suspectFailures when the current attempt started
+	clientErr int             // status of a provider's client-error answer, if any: the request's own mistake
+	providers []*NodeProvider // to try it on, in order
 }
 
 // handleProviderFailure taints the failed provider and logs the failure.
@@ -495,7 +495,6 @@ func (p *Proxy) forwardRequest(w http.ResponseWriter, r *http.Request, rs *reque
 	// Check for non-2xx status codes
 	if p.HasNodeProviderFailed(resp.StatusCode) && !p.isClientError(resp.StatusCode) {
 		if isRefusal(resp.StatusCode) {
-			rs.refused++
 			p.logger.Debug("provider refused request, trying next",
 				"provider", name,
 				"status", resp.StatusCode,
@@ -516,8 +515,8 @@ func (p *Proxy) forwardRequest(w http.ResponseWriter, r *http.Request, rs *reque
 		return forwardRetry
 	}
 
-	// A rate-limit JSON-RPC error in a 2xx is a 429 in all but status. The last
-	// provider's is handed back to the client.
+	// A rate-limit JSON-RPC error in a 2xx is a 429 in all but status. It is handed
+	// back to the client if there is no other provider to try.
 	buf := copyBufPool.Get().(*[]byte) //nolint:forcetypeassert // the pool only holds *[]byte
 	defer copyBufPool.Put(buf)
 	head, limited := readAhead(r.Method, resp, *buf)
@@ -528,13 +527,12 @@ func (p *Proxy) forwardRequest(w http.ResponseWriter, r *http.Request, rs *reque
 		return forwardRetry
 	}
 	if isWebPage(resp, head) {
-		rs.refused++
 		p.logger.Debug("provider answered with a web page, trying next", "provider", name, "path", p.hcm.path)
 		return forwardRetry
 	}
 	if limited {
 		hc.TaintRateLimited(retryAfter(resp.Header))
-		if !last {
+		if !last || len(p.withTainted(rs, "http")) > len(rs.providers) {
 			p.handleProviderFailure(target, r, rs, false, start, resp.StatusCode, &rateLimitedError{})
 			return forwardRetry
 		}
@@ -631,9 +629,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		delete(header, "Cookie")
 	}
 
-	var rs requestState
-	for i := 0; i < len(healthyProviders); i++ {
-		target := healthyProviders[i]
+	rs := requestState{providers: healthyProviders}
+	for i := 0; i < len(rs.providers); i++ {
+		target := rs.providers[i]
 		name := target.Name()
 
 		// Client gone: don't fail over (or taint) on its behalf
@@ -662,7 +660,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 				p.logger.Debug("WebSocket connection failed, trying next provider",
 					"failed_provider", name,
-					"total_providers", len(healthyProviders))
+					"total_providers", len(rs.providers))
+				if i == len(rs.providers)-1 {
+					rs.providers = p.withTainted(&rs, connType)
+				}
 				continue
 			}
 			// Connected - safe to upgrade; the proxy takes over targetConn
@@ -676,13 +677,12 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			url = appendPath(url, r.URL.EscapedPath())
 		}
 
-		last := i == len(healthyProviders)-1
+		last := i == len(rs.providers)-1
 		if p.forwardRequest(w, r, &rs, header, bodyBytes, start, target, url, last) == forwardDone {
 			return
 		}
-		if rs.refused == len(healthyProviders) {
-			// None in service takes this request: a tainted one may
-			healthyProviders = p.appendLastResortProviders(healthyProviders, connType)
+		if last {
+			rs.providers = p.withTainted(&rs, connType)
 		}
 		if rs.suspect >= maxSuspectFailures {
 			p.logger.Warn("request timed out or failed on several providers, not failing over further",
@@ -770,6 +770,17 @@ func (p *Proxy) getHealthyProviders(connType string) *[]*NodeProvider {
 		}
 	}
 	return healthy
+}
+
+// withTainted returns the request's providers, all of which failed it, with the
+// tainted ones to try next: one may have recovered since. None is added after a
+// response timeout, 5xx or client error: that may be the request's own doing, not
+// worth waiting on dead providers for.
+func (p *Proxy) withTainted(rs *requestState, connType string) []*NodeProvider {
+	if rs.suspect > 0 || rs.clientErr != 0 {
+		return rs.providers
+	}
+	return p.appendLastResortProviders(rs.providers, connType)
 }
 
 // appendLastResortProviders appends the providers not in dst that have a health

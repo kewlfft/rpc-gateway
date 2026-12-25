@@ -311,3 +311,40 @@ func TestWebSocketClientMayPause(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, msg, size)
 }
+
+// A message that takes longer than the read timeout to deliver isn't cut.
+func TestWebSocketLargeMessageToSlowClient(t *testing.T) {
+	t.Parallel()
+	const size = 48 << 20 // more than the sockets' buffers hold
+	upgrader := websocket.Upgrader{}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if conn, err := upgrader.Upgrade(w, r, nil); err == nil {
+			_ = conn.WriteMessage(websocket.BinaryMessage, make([]byte, size))
+			_, _, _ = conn.ReadMessage()
+			_ = conn.Close()
+		}
+	}))
+	t.Cleanup(upstream.Close)
+	p := NewWebSocketProxy("ws"+strings.TrimPrefix(upstream.URL, "http"), 200*time.Millisecond, quietLogger)
+	p.pingInterval = 400 * time.Millisecond // read timeout: 1 s
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if target, err := p.createNewConnection(); err == nil {
+			p.serve(w, r, target)
+		}
+	}))
+	t.Cleanup(gw.Close)
+	client, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(gw.URL, "http"), nil)
+	require.NoError(t, err)
+	defer client.Close()
+	_, reader, err := client.NextReader()
+	require.NoError(t, err)
+	var n int64
+	for err == nil {
+		var part int64
+		part, err = io.CopyN(io.Discard, reader, size/40)
+		n += part
+		time.Sleep(50 * time.Millisecond) // 2 s in all
+	}
+	assert.ErrorIs(t, err, io.EOF)
+	assert.EqualValues(t, size, n)
+}

@@ -43,6 +43,21 @@ type WebSocketProxy struct {
 	sessions map[*wsSession]struct{} // open sessions
 }
 
+// deadlineReader reads a message from conn and restarts its read deadline on each
+// Read, so a large message may take as long as it needs over a slow link.
+type deadlineReader struct {
+	io.Reader
+	conn    *websocket.Conn
+	timeout time.Duration
+}
+
+func (d *deadlineReader) Read(b []byte) (int, error) {
+	if err := d.conn.SetReadDeadline(time.Now().Add(d.timeout)); err != nil {
+		return 0, err
+	}
+	return d.Reader.Read(b)
+}
+
 type wsSession struct {
 	kill chan struct{} // closed to end the session
 	done chan struct{} // closed once it has ended
@@ -127,9 +142,6 @@ func (p *WebSocketProxy) serve(w http.ResponseWriter, r *http.Request, targetCon
 		}
 		for {
 			mt, reader, err := src.NextReader()
-			if err == nil {
-				err = src.SetReadDeadline(time.Now().Add(readTimeout))
-			}
 			if err != nil {
 				return fail("read", err)
 			}
@@ -137,7 +149,7 @@ func (p *WebSocketProxy) serve(w http.ResponseWriter, r *http.Request, targetCon
 			if err != nil {
 				return fail("write", err)
 			}
-			if _, err := io.Copy(writer, reader); err != nil {
+			if _, err := io.Copy(writer, &deadlineReader{reader, src, readTimeout}); err != nil {
 				// writer is left open: closing it would pass the part off as a whole message
 				return fail("copy", err)
 			}

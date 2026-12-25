@@ -1,9 +1,9 @@
 // Run the gateway's health check once on every HTTP/WS URL of a config and
-// report the failures.
+// report the failures, and the paths whose URLs are on different networks.
 //
 //	go run -C ~/dev/rpc-gateway ./cmd/check-rpc [flags] [config.yml]
 //
-// Exit 1 if any URL fails.
+// Exit 1 if there are any.
 package main
 
 import (
@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -47,6 +48,24 @@ func endpoints(cfg rpcgateway.Config, timeout time.Duration) []result {
 		}
 	}
 	return out
+}
+
+// mixedPaths lists the paths whose URLs are on different networks: the gateway
+// excludes the odd ones out, or refuses to serve the path.
+func mixedPaths(results []result) []string {
+	var mixed []string
+	networks := make(map[string]string)
+	for _, r := range results {
+		if r.network == "" {
+			continue
+		}
+		if n, ok := networks[r.Path]; !ok {
+			networks[r.Path] = r.network
+		} else if n != r.network && !slices.Contains(mixed, r.Path) {
+			mixed = append(mixed, r.Path)
+		}
+	}
+	return mixed
 }
 
 func main() {
@@ -94,8 +113,12 @@ func main() {
 			fmt.Printf("     → %v\n", r.err)
 		}
 	}
+	mixed := mixedPaths(results)
+	for _, p := range mixed {
+		fmt.Printf("FAIL %s: its URLs are on different networks\n", p)
+	}
 	fmt.Printf("\n%d ok, %d fail\n", len(results)-fail, fail)
-	if fail > 0 {
+	if fail+len(mixed) > 0 {
 		os.Exit(1)
 	}
 }

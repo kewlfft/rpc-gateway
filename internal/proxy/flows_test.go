@@ -1475,3 +1475,31 @@ func TestLastResortTriesFailedChecksLast(t *testing.T) {
 		assert.Zero(t, time.Since(start))
 	})
 }
+
+// When the last provider in service fails a request, tainted ones are tried, as
+// one may have recovered; but not after a timeout or 5xx, the request's own
+// doing maybe.
+func TestTaintedTriedWhenLastInServiceFails(t *testing.T) {
+	const limited = `{"jsonrpc":"2.0","id":9,"error":{"code":429,"message":"rate limit"}}`
+	good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, `{}`) }))
+	t.Cleanup(good.Close)
+	for name, tc := range map[string]struct {
+		fail http.HandlerFunc
+		want int
+	}{
+		"429":             {func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusTooManyRequests) }, http.StatusOK},
+		"rate-limit body": {func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, limited) }, http.StatusOK},
+		"cut":             {func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }, http.StatusOK},
+		"500":             {func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusInternalServerError) }, http.StatusServiceUnavailable},
+	} {
+		t.Run(name, func(t *testing.T) {
+			bad := httptest.NewServer(tc.fail)
+			t.Cleanup(bad.Close)
+			p := newTimeoutProxy(t, time.Second, good.URL, bad.URL)
+			p.targets[0].httpChecker.TaintHealthCheck()
+			rr := postRPC(p, "/", nil)
+			assert.Equal(t, tc.want, rr.Code)
+			assert.NotContains(t, rr.Body.String(), "rate limit")
+		})
+	}
+}
