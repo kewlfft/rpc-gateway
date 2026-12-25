@@ -25,7 +25,6 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/kewlfft/rpc-gateway/internal/rpcgateway"
-	"go.yaml.in/yaml/v3"
 )
 
 func httpOK(status int) bool { return status >= 200 && status < 300 }
@@ -449,16 +448,8 @@ func main() {
 	if flag.NArg() > 0 {
 		cfgPath = flag.Arg(0)
 	}
-	raw, err := os.ReadFile(cfgPath)
+	cfg, err := rpcgateway.LoadConfig(cfgPath)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(2)
-	}
-	var cfg rpcgateway.Config
-	// Strict, as the gateway reads it: unknown keys are errors
-	dec := yaml.NewDecoder(bytes.NewReader(raw))
-	dec.KnownFields(true)
-	if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
 	}

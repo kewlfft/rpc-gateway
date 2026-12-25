@@ -259,20 +259,27 @@ func NewRPCGateway(config Config) (*RPCGateway, error) {
 	}, nil
 }
 
-// NewRPCGatewayFromConfigFile creates an instance of RPCGateway from provided configuration file.
-func NewRPCGatewayFromConfigFile(s string) (*RPCGateway, error) {
-	data, err := os.ReadFile(s)
-	if err != nil {
-		return nil, err
-	}
-
-	// Strict decoding: unknown keys (typos, removed options such as "metrics")
-	// are errors instead of being silently ignored
+// LoadConfig reads a configuration file. Decoding is strict: unknown keys (typos,
+// removed options such as "metrics") are errors instead of being silently ignored.
+func LoadConfig(file string) (Config, error) {
 	var config Config
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return config, err
+	}
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	dec.KnownFields(true)
 	if err := dec.Decode(&config); err != nil && !errors.Is(err, io.EOF) {
-		return nil, fmt.Errorf("invalid config %s: %w", s, err)
+		return config, fmt.Errorf("invalid config %s: %w", file, err)
+	}
+	return config, nil
+}
+
+// NewRPCGatewayFromConfigFile creates an instance of RPCGateway from provided configuration file.
+func NewRPCGatewayFromConfigFile(s string) (*RPCGateway, error) {
+	config, err := LoadConfig(s)
+	if err != nil {
+		return nil, err
 	}
 
 	paths := make([]string, 0, len(config.Proxies))
