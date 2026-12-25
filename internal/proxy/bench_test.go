@@ -58,7 +58,9 @@ func newBenchProxy(b *testing.B) *Proxy {
 	if err != nil {
 		b.Fatal(err)
 	}
-	p.transport = memTransport{}
+	for _, target := range p.targets {
+		target.httpChecker.httpClient.Transport = memTransport{}
+	}
 	return p
 }
 

@@ -201,14 +201,15 @@ type HealthChecker struct {
 	onTaintLifted func()
 	// Consecutive live requests that timed out or got a 5xx; see Proxy.handleProviderFailure
 	suspectFailures atomic.Uint32
+	answers         atomic.Uint32 // to live requests, whatever their status
 }
 
 func NewHealthChecker(config HealthCheckerConfig) *HealthChecker {
 	config.ChainType = cmp.Or(config.ChainType, "evm")
 	config.ConnectionType = cmp.Or(config.ConnectionType, "http")
 
-	// Share the same connection pool as user requests for this proxy path
-	httpClient := CreateOptimizedHTTPClient(config.Path, config.Timeout)
+	// User requests to the provider use the same connection pool
+	httpClient := CreateOptimizedHTTPClient(config.Path+" "+config.Name, config.Timeout)
 
 	h := &HealthChecker{
 		config:        config,

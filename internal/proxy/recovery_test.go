@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -283,5 +284,80 @@ func TestLagFoundDuringCheckIsKept(t *testing.T) {
 		hc.CheckAndSetHealth()
 		require.True(t, tainted)
 		assert.True(t, hc.IsTainted())
+	})
+}
+
+// losingConn is a connection whose network can go away: from then on what is
+// written to it is lost, without an error.
+type losingConn struct {
+	net.Conn
+	lost *atomic.Int32 // connections up to this number
+	n    int32
+}
+
+func (c losingConn) Write(b []byte) (int, error) {
+	if c.n <= c.lost.Load() {
+		return len(b), nil
+	}
+	return c.Conn.Write(b)
+}
+
+// Connections kept open that a network change has cut are dropped at the first
+// timeout on one, not tried one by one. Those of a provider that still answers
+// other requests stay: it is the request that is slow.
+func TestLostConnectionsAreNotReused(t *testing.T) {
+	bubble(t, func(t *testing.T) {
+		var opened, lost [3]atomic.Int32
+		urls := make([]string, 0, 3)
+		for i := range 3 {
+			url := fakeServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				time.Sleep(10 * time.Millisecond) // requests overlap, each on its own connection
+				if r.URL.RawQuery == "slow" {
+					time.Sleep(time.Second)
+				}
+				mockEVMHealthRPC(w, r)
+			})).URL
+			urls = append(urls, url)
+			addr := strings.TrimPrefix(url, "http://") + ":80"
+			dial, _ := fakeDials.Load(addr)
+			fakeDials.Store(addr, func(ctx context.Context, network, addr string) (net.Conn, error) {
+				c, err := dial.(func(context.Context, string, string) (net.Conn, error))(ctx, network, addr)
+				return losingConn{c, &lost[i], opened[i].Add(1)}, err
+			})
+		}
+		p := newTimeoutProxy(t, 200*time.Millisecond, urls...)
+		burst := func() {
+			var wg sync.WaitGroup
+			for range 10 {
+				wg.Go(func() { assert.Equal(t, http.StatusOK, postRPC(p, "/", nil).Code) })
+			}
+			wg.Wait()
+		}
+		for _, target := range p.targets { // each provider's turn to serve
+			burst()
+			target.httpChecker.TaintHealthCheck()
+		}
+		for i, target := range p.targets {
+			target.httpChecker.RemoveTaint()
+			lost[i].Store(opened[i].Load())
+		}
+
+		// Failover stops after two timeouts
+		assert.Equal(t, http.StatusServiceUnavailable, postRPC(p, "/", nil).Code)
+		start := time.Now()
+		for range 10 {
+			assert.Equal(t, http.StatusOK, postRPC(p, "/", nil).Code)
+		}
+		assert.Equal(t, 100*time.Millisecond, time.Since(start), "no more timeouts")
+
+		burst()
+		before := opened[0].Load()
+		var slow sync.WaitGroup
+		slow.Go(func() { postRPC(p, "/?slow", nil) })
+		time.Sleep(50 * time.Millisecond)
+		burst()
+		slow.Wait()
+		burst()
+		assert.LessOrEqual(t, opened[0].Load(), before+2, "connections kept but the slow request's own")
 	})
 }

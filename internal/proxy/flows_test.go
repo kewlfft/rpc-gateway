@@ -47,7 +47,9 @@ func newProxy(t *testing.T, config Config) *Proxy {
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		p.hcm.Stop()
-		CreateOptimizedHTTPClient(config.Path, config.Timeout).CloseIdleConnections()
+		for _, hc := range p.hcm.checkers {
+			hc.httpClient.CloseIdleConnections()
+		}
 	})
 	return p
 }
@@ -1133,7 +1135,7 @@ func TestSlowTLSHandshakeServesLaterRequests(t *testing.T) {
 	})
 	defer fakeDials.Delete("slow.test:443")
 	p := newTimeoutProxy(t, 100*time.Millisecond, "https://slow.test")
-	p.transport.(*http.Transport).TLSClientConfig.InsecureSkipVerify = true //nolint:gosec // the test's own server
+	p.targets[0].httpChecker.httpClient.Transport.(*http.Transport).TLSClientConfig.InsecureSkipVerify = true //nolint:gosec // the test's own server
 	assert.Equal(t, http.StatusServiceUnavailable, postRPC(p, "/", nil).Code)
 	time.Sleep(400 * time.Millisecond)
 	assert.Equal(t, http.StatusOK, postRPC(p, "/", nil).Code)
@@ -1267,13 +1269,13 @@ func TestHalfClosedClientGetsErrorOnFailover(t *testing.T) {
 	assert.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
 }
 
-// Paths never share a connection pool, whatever their names.
-func TestPathsHaveTheirOwnClient(t *testing.T) {
+// Paths and providers never share a connection pool, whatever their names.
+func TestProvidersHaveTheirOwnClient(t *testing.T) {
 	a := CreateOptimizedHTTPClient(t.Name(), time.Second)
 	b := CreateOptimizedHTTPClient("proxy-"+t.Name(), time.Minute)
 	assert.NotSame(t, a, b)
-	p := newTestProxy(t, "", httpTarget("p", "http://p.test"))
-	assert.Same(t, p.transport, p.targets[0].httpChecker.httpClient.Transport, "checks share the live requests' pool")
+	p := newTestProxy(t, "", httpTarget("a", "http://p.test"), httpTarget("b", "http://p.test"))
+	assert.NotSame(t, p.targets[0].httpChecker.httpClient, p.targets[1].httpChecker.httpClient)
 }
 
 // A failed check is blamed on the request that failed.
@@ -1412,4 +1414,51 @@ func TestRefusedRequestTriesTaintedProviders(t *testing.T) {
 	p.targets[3].httpChecker.wrongChain.Store(true)
 	assert.Equal(t, http.StatusServiceUnavailable, postRPC(p, "/", nil).Code)
 	assert.EqualValues(t, 4, refusals.Load(), "each tried once")
+}
+
+// A web page in a 2xx (maintenance, a login) is no answer to an RPC request: the
+// next provider is tried. JSON is one, whatever its Content-Type.
+func TestWebPageFailsOver(t *testing.T) {
+	const page, answer = "\n<!DOCTYPE html><html>maintenance</html>", `{"jsonrpc":"2.0","id":9,"result":"<html>"}`
+	gzipped := func(s string) string {
+		var b strings.Builder
+		zw := gzip.NewWriter(&b)
+		_, _ = zw.Write([]byte(s))
+		_ = zw.Close()
+		return b.String()
+	}
+	for name, tc := range map[string]struct {
+		body, contentType, encoding string
+		page                        bool
+	}{
+		"page":         {page, "text/html; charset=utf-8", "", true},
+		"large page":   {page + strings.Repeat(" ", 2*maxReadAheadBody), "text/html", "", true},
+		"gzipped page": {gzipped(page), "text/html", "gzip", true},
+		"answer":       {answer, "text/html", "", false},
+		"gzipped":      {gzipped(answer), "text/html", "gzip", false},
+		"empty":        {"", "text/html", "", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", tc.contentType)
+				w.Header().Set("Content-Length", strconv.Itoa(len(tc.body)))
+				if tc.encoding != "" {
+					w.Header().Set("Content-Encoding", tc.encoding)
+				}
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer a.Close()
+			b := httptest.NewServer(http.HandlerFunc(mockEVMHealthRPC))
+			defer b.Close()
+			p := newTestProxy(t, "", httpTarget("a", a.URL), httpTarget("b", b.URL))
+			body := postRPC(p, "/", nil).Body.String()
+			if tc.page {
+				assert.Contains(t, body, "0x1234")
+				assert.Equal(t, http.StatusServiceUnavailable, postRPC(newTestProxy(t, "", httpTarget("a", a.URL)), "/", nil).Code)
+			} else {
+				assert.Equal(t, tc.body, body)
+			}
+			assert.False(t, p.targets[0].httpChecker.IsTainted(), "left to the health checks")
+		})
+	}
 }

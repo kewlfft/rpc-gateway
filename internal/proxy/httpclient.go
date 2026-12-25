@@ -20,9 +20,9 @@ var (
 // dialContext is the transports' dialer; tests replace it to reach in-memory servers.
 var dialContext = new(net.Dialer).DialContext
 
-// CreateOptimizedHTTPClient returns the shared HTTP client for a proxy path, creating it
-// on first use. User requests and health checks for the same path share one connection
-// pool; the timeout of the first call for a key wins.
+// CreateOptimizedHTTPClient returns the HTTP client for key, a provider of a proxy
+// path, creating it on first use: its user requests and health checks share one
+// connection pool. The timeout of the first call for a key wins.
 func CreateOptimizedHTTPClient(key string, timeout time.Duration) *http.Client {
 	httpClientsMu.Lock()
 	defer httpClientsMu.Unlock()

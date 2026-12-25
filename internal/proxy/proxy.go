@@ -3,6 +3,7 @@ package proxy
 import (
 	"bytes"
 	"cmp"
+	"compress/gzip"
 	"context"
 	"errors"
 	"fmt"
@@ -31,7 +32,6 @@ type Proxy struct {
 	logger      *slog.Logger
 	targets     []*NodeProvider
 	chainType   string
-	transport   http.RoundTripper // shared pooled transport; see forwardRequest
 	healthyPool sync.Pool
 }
 
@@ -50,15 +50,11 @@ func NewProxy(config Config) (*Proxy, error) {
 		return nil, fmt.Errorf("failed to create health check manager: %w", err)
 	}
 
-	// Shared connection pool with the health checkers of this path
-	client := CreateOptimizedHTTPClient(config.Path, config.Timeout)
-
 	proxy := &Proxy{
 		hcm:       hcm,
 		timeout:   config.Timeout,
 		logger:    config.Logger,
 		chainType: config.ChainType,
-		transport: client.Transport,
 	}
 	proxy.healthyPool.New = func() any { return new(make([]*NodeProvider, 0, len(config.Targets))) }
 
@@ -353,10 +349,10 @@ const (
 // out, and records its error, per stallTimeoutReader.
 func readAhead(method string, resp *http.Response, buf []byte) (head []byte, limited bool) {
 	n := resp.ContentLength
-	if n == 0 || n > maxReadAheadBody || method == http.MethodHead {
+	if n == 0 || (n > maxReadAheadBody && !isHTML(resp)) || method == http.MethodHead {
 		return nil, false
 	}
-	if n < 0 {
+	if n < 0 || n > maxReadAheadBody {
 		n = maxReadAheadBody
 	}
 	read, _ := io.ReadFull(resp.Body, buf[:n]) // short if the body ends first
@@ -366,14 +362,36 @@ func readAhead(method string, resp *http.Response, buf []byte) (head []byte, lim
 	return head, limited
 }
 
+func isHTML(resp *http.Response) bool {
+	return strings.HasPrefix(resp.Header.Get("Content-Type"), "text/html")
+}
+
+// isWebPage reports whether a response whose body starts with head is a web page
+// (maintenance, a login) rather than an answer, which some may serve as text/html.
+func isWebPage(resp *http.Response, head []byte) bool {
+	if !isHTML(resp) {
+		return false
+	}
+	if strings.EqualFold(resp.Header.Get("Content-Encoding"), "gzip") {
+		zr, err := gzip.NewReader(bytes.NewReader(head))
+		if err != nil {
+			return false
+		}
+		start := make([]byte, 64)
+		n, _ := io.ReadFull(zr, start) // short if the page or head ends first
+		head = start[:n]
+	}
+	return bytes.HasPrefix(bytes.TrimSpace(head), []byte("<"))
+}
+
 // forwardRequest handles both standard and Tron requests with direct streaming
 // header is the client's header without hop-by-hop fields; it must not be modified.
 // If last is set, a client-error response is returned to the client instead of failing over.
 func (p *Proxy) forwardRequest(w http.ResponseWriter, r *http.Request, rs *requestState, header http.Header, body []byte, start time.Time, target *NodeProvider, urlPath string, last bool) forwardResult {
 	name := target.Name()
-	if hc := target.httpChecker; hc != nil {
-		rs.seen = hc.suspectFailures.Load()
-	}
+	hc := target.httpChecker // never nil: it is what makes target a candidate
+	rs.seen = hc.suspectFailures.Load()
+	answers := hc.answers.Load()
 
 	// Detached from r.Context(), so a client cancel never looks like a provider failure.
 	// One timer enforces p.timeout twice: first until the response headers arrive,
@@ -383,9 +401,12 @@ func (p *Proxy) forwardRequest(w http.ResponseWriter, r *http.Request, rs *reque
 	defer cancel(nil)
 	timer := time.AfterFunc(p.timeout, func() { cancel(errUpstreamTimeout) })
 	defer timer.Stop()
-	var connected atomic.Bool
+	var connected, reused atomic.Bool
 	traced := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
-		GotConn: func(httptrace.GotConnInfo) { connected.Store(true) },
+		GotConn: func(info httptrace.GotConnInfo) {
+			connected.Store(true)
+			reused.Store(info.Reused)
+		},
 	})
 
 	// Create request with proper URL using the new context
@@ -423,7 +444,7 @@ func (p *Proxy) forwardRequest(w http.ResponseWriter, r *http.Request, rs *reque
 	// Call the transport directly: http.Client would clone all headers (for redirects)
 	// and arm a second deadline timer per request. Our ctx already enforces p.timeout,
 	// and redirects are not followed (a 3xx counts as a provider failure).
-	resp, err := p.transport.RoundTrip(req)
+	resp, err := hc.httpClient.Transport.RoundTrip(req) // connections shared with the health checks
 	if err != nil {
 		// Our timer, or the transport's ResponseHeaderTimeout (same duration),
 		// whichever fired first
@@ -444,9 +465,15 @@ func (p *Proxy) forwardRequest(w http.ResponseWriter, r *http.Request, rs *reque
 		}
 		// Without a connection, the request can't be what took too long
 		suspect := timedOut && connected.Load()
+		if suspect && reused.Load() && hc.answers.Load() == answers {
+			// Maybe not the request, but a network change that cut all the provider's
+			// open connections: the next requests would time out on them one by one
+			hc.httpClient.CloseIdleConnections()
+		}
 		p.handleProviderFailure(target, r, rs, suspect, start, http.StatusServiceUnavailable, err)
 		return forwardRetry
 	}
+	hc.answers.Add(1)
 	defer resp.Body.Close()
 	// Headers are in: from now on the timeout applies to each body read, not the total
 	timer.Stop()
@@ -481,7 +508,7 @@ func (p *Proxy) forwardRequest(w http.ResponseWriter, r *http.Request, rs *reque
 			"status", resp.StatusCode,
 			"method", r.Method,
 			"url", urlPath)
-		if hc := target.httpChecker; hc != nil && resp.StatusCode == http.StatusTooManyRequests {
+		if resp.StatusCode == http.StatusTooManyRequests {
 			hc.TaintRateLimited(retryAfter(resp.Header)) // handleProviderFailure's taint is then a no-op
 		}
 		suspect := resp.StatusCode != http.StatusTooManyRequests // a 5xx or 408; a 429 is about the provider
@@ -500,10 +527,13 @@ func (p *Proxy) forwardRequest(w http.ResponseWriter, r *http.Request, rs *reque
 		p.handleProviderFailure(target, r, rs, timedOut, start, resp.StatusCode, respBody.err)
 		return forwardRetry
 	}
+	if isWebPage(resp, head) {
+		rs.refused++
+		p.logger.Debug("provider answered with a web page, trying next", "provider", name, "path", p.hcm.path)
+		return forwardRetry
+	}
 	if limited {
-		if hc := target.httpChecker; hc != nil {
-			hc.TaintRateLimited(retryAfter(resp.Header))
-		}
+		hc.TaintRateLimited(retryAfter(resp.Header))
 		if !last {
 			p.handleProviderFailure(target, r, rs, false, start, resp.StatusCode, &rateLimitedError{})
 			return forwardRetry
@@ -511,7 +541,7 @@ func (p *Proxy) forwardRequest(w http.ResponseWriter, r *http.Request, rs *reque
 	}
 
 	// The provider answered: earlier timeouts or 5xx on it were the requests' own
-	if hc := target.httpChecker; hc != nil && hc.suspectFailures.Load() != 0 {
+	if hc.suspectFailures.Load() != 0 {
 		hc.suspectFailures.Store(0)
 	}
 
