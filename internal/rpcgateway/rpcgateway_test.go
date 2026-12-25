@@ -135,6 +135,13 @@ func TestConfigValidation(t *testing.T) {
 		}
 	}
 	require.NoError(t, valid().validate())
+	c := valid()
+	c.Proxies[0].Path, c.Proxies[0].ChainType = "eth/mainnet", "tron"
+	c.Proxies[0].Targets[0].Connection = proxy.ConnectionConfig{
+		HTTP:      proxy.HTTPConnection{URL: "https://user:pass@a:8545/v1?key=x"},
+		WebSocket: proxy.WebSocketConnection{URL: "wss://a/ws"},
+	}
+	require.NoError(t, c.validate())
 
 	for name, tc := range map[string]struct {
 		mutate func(*Config)
@@ -150,6 +157,14 @@ func TestConfigValidation(t *testing.T) {
 		"unnamed target":   {func(c *Config) { c.Proxies[0].Targets[0].Name = "" }, "without a name"},
 		"duplicate target": {func(c *Config) { c.Proxies[0].Targets[1].Name = "a" }, "duplicate target"},
 		"target sans URL":  {func(c *Config) { c.Proxies[0].Targets[0].Connection.HTTP.URL = "" }, "no URL"},
+		"leading slash":    {func(c *Config) { c.Proxies[0].Path = "/eth" }, "slash"},
+		"trailing slash":   {func(c *Config) { c.Proxies[0].Path = "eth/" }, "slash"},
+		"space in path":    {func(c *Config) { c.Proxies[0].Path = "e th" }, "spaces"},
+		"wildcard path":    {func(c *Config) { c.Proxies[0].Path = "{x}" }, "braces"},
+		"chain type":       {func(c *Config) { c.Proxies[0].ChainType = "Solana" }, "chainType"},
+		"no scheme":        {func(c *Config) { c.Proxies[0].Targets[0].Connection.HTTP.URL = "127.0.0.1:1" }, "HTTP URL"},
+		"no host":          {func(c *Config) { c.Proxies[0].Targets[0].Connection.HTTP.URL = "http:///x" }, "HTTP URL"},
+		"http as ws":       {func(c *Config) { c.Proxies[0].Targets[0].Connection.WebSocket.URL = "https://a" }, "WebSocket URL"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			c := valid()

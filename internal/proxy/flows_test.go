@@ -1028,3 +1028,75 @@ func TestTron404IsAClientError(t *testing.T) {
 	assert.False(t, p.hcm.GetHealthChecker("a", "http").IsTainted())
 	assert.False(t, p.hcm.GetHealthChecker("b", "http").IsTainted())
 }
+
+// A provider refusing a request (a method outside its plan) is passed over
+// without a taint, however many refuse it; if all do, the client gets the last
+// refusal.
+func TestRefusedRequestFailsOverWithoutTaint(t *testing.T) {
+	upstream := func(status int, body string) string {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(body))
+		}))
+		t.Cleanup(srv.Close)
+		return srv.URL
+	}
+	a, b := httpTarget("a", upstream(401, "no")), httpTarget("b", upstream(403, "not in plan"))
+	ok := httpTarget("ok", upstream(200, `{"jsonrpc":"2.0","id":9,"result":"0x1"}`))
+	for name, tc := range map[string]struct {
+		targets []NodeProviderConfig
+		status  int
+		body    string
+	}{
+		"one accepts": {[]NodeProviderConfig{a, b, ok}, 200, `"0x1"`},
+		"all refuse":  {[]NodeProviderConfig{a, b}, 403, "not in plan"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := newTestProxy(t, "", tc.targets...)
+			rr := postRPC(p, "/", nil)
+			assert.Equal(t, tc.status, rr.Code)
+			assert.Contains(t, rr.Body.String(), tc.body)
+			for _, target := range p.targets {
+				assert.True(t, target.IsHealthy("http"), target.Name())
+			}
+		})
+	}
+}
+
+// The gateway's own errors echo the request's id exactly, beyond float64's
+// precision too.
+func TestErrorResponseKeepsExactID(t *testing.T) {
+	p := newTestProxy(t, "", httpTarget("p", "http://127.0.0.1:1"))
+	for sent, want := range map[string]string{
+		`{"jsonrpc":"2.0","id":1766600000123456789}`: `1766600000123456789`,
+		`{"jsonrpc":"2.0","id":"abc"}`:               `"abc"`,
+		`{"jsonrpc":"2.0"}`:                          `null`,
+		`[{"jsonrpc":"2.0","id":1}]`:                 `null`,
+	} {
+		rr := postBody(p, "/", []byte(sent), func(r *http.Request) { r.Header.Set("Content-Type", "application/json") })
+		assert.Contains(t, rr.Body.String(), `"id":`+want, sent)
+	}
+}
+
+// A TLS handshake that never completes is given up: the transport's dial isn't
+// tied to the request, so without a limit its connection would stay open.
+func TestHungTLSHandshakeIsClosed(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer ln.Close()
+	closed := make(chan struct{})
+	go func() {
+		if conn, err := ln.Accept(); err == nil {
+			_, _ = io.Copy(io.Discard, conn)
+			conn.Close()
+			close(closed)
+		}
+	}()
+	p := newTimeoutProxy(t, 100*time.Millisecond, "https://"+ln.Addr().String())
+	assert.Equal(t, http.StatusServiceUnavailable, postRPC(p, "/", nil).Code)
+	select {
+	case <-closed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("connection still open")
+	}
+}

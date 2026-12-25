@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  GOLANGVERSION: 1.27.4
+  GOLANGVERSION: 1.27.5
 
 jobs:
   test:
@@ -52,7 +52,7 @@ jobs:
         with:
           go-version: ${{ env.GOLANGVERSION }}
       - uses: actions/checkout@v7
-      - uses: golangci/golangci-lint-action@v9
+      - uses: golangci/golangci-lint-action@v10
         with:
           version: latest
           args: --verbose --config .golangci.yml

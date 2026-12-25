@@ -271,6 +271,10 @@ func (h *HealthCheckManager) checkNetworks() bool {
 	var majority string
 	for n, ps := range voters {
 		if len(ps)*2 > len(providers) {
+			if majority != "" { // two of them: providers whose own endpoints disagree
+				majority = ""
+				break
+			}
 			majority = n
 		}
 	}

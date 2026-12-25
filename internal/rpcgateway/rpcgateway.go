@@ -9,7 +9,10 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
+	"path"
+	"slices"
 	"strings"
 	"time"
 
@@ -47,6 +50,7 @@ func (r *RPCGateway) Start(c context.Context) error {
 	go func() {
 		if err := r.server.Serve(ln); isUnexpectedServerError(err) {
 			slog.Error("rpc-gateway server error", "error", err)
+			os.Exit(1) // it no longer serves: let the service manager restart it
 		}
 	}()
 
@@ -81,7 +85,8 @@ func (r *RPCGateway) Stop() {
 
 // validate rejects configs that would misbehave silently: a missing interval
 // makes health checks run back to back, a zero timeout fails every request,
-// and duplicate paths or provider names shadow each other.
+// duplicate paths or provider names shadow each other, and a malformed path,
+// chain type or URL fails every request.
 func (c Config) validate() error {
 	if c.Port == "" {
 		return errors.New("invalid config: port is required")
@@ -91,6 +96,10 @@ func (c Config) validate() error {
 		switch {
 		case p.Path == "":
 			return errors.New("invalid config: proxy without a path")
+		case path.Clean("/"+p.Path) != "/"+p.Path || strings.ContainsAny(p.Path, " \t{}"):
+			return fmt.Errorf("invalid config: path %q: must have no leading or trailing slash, empty or dot segments, spaces or braces", p.Path)
+		case !slices.Contains([]string{"", "evm", "solana", "tron"}, p.ChainType):
+			return fmt.Errorf("invalid config: path %q: unknown chainType %q (evm, solana or tron)", p.Path, p.ChainType)
 		case paths[p.Path]:
 			return fmt.Errorf("invalid config: duplicate path %q", p.Path)
 		}
@@ -113,11 +122,22 @@ func (c Config) validate() error {
 				return fmt.Errorf("invalid config: path %q: duplicate target name %q", p.Path, t.Name)
 			case t.Connection.HTTP.URL == "" && t.Connection.WebSocket.URL == "":
 				return fmt.Errorf("invalid config: path %q: target %q has no URL", p.Path, t.Name)
+			case !validURL(t.Connection.HTTP.URL, "http"):
+				return fmt.Errorf("invalid config: path %q: target %q: HTTP URL must be http(s)://host...", p.Path, t.Name)
+			case !validURL(t.Connection.WebSocket.URL, "ws"):
+				return fmt.Errorf("invalid config: path %q: target %q: WebSocket URL must be ws(s)://host...", p.Path, t.Name)
 			}
 			names[t.Name] = true
 		}
 	}
 	return nil
+}
+
+// validURL reports whether raw is empty (endpoint not configured) or a URL with
+// a host and the given scheme or its TLS form.
+func validURL(raw, scheme string) bool {
+	u, err := url.Parse(raw)
+	return raw == "" || (err == nil && u.Host != "" && (u.Scheme == scheme || u.Scheme == scheme+"s"))
 }
 
 func NewRPCGateway(config Config) (*RPCGateway, error) {

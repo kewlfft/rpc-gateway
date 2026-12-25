@@ -60,11 +60,8 @@ func (h *HealthChecker) makeJSONRPCCall[P any](ctx context.Context, method strin
 	if err := jsonv2.UnmarshalRead(resp.Body, &out); err != nil {
 		return nil, fmt.Errorf("failed to decode response: %w", err)
 	}
-	if out.Error.rateLimited() {
-		return nil, fmt.Errorf("RPC error: %s: %w", out.Error.Message, &rateLimitedError{})
-	}
-	if out.Error != nil {
-		return nil, fmt.Errorf("RPC error: %s", out.Error.Message)
+	if err := out.Error.err(); err != nil {
+		return nil, err
 	}
 	return &out, nil
 }
@@ -144,20 +141,30 @@ type blockSample struct {
 	at     time.Time
 	rate   float64 // blocks/s from this endpoint's earlier samples, if rateOK
 	rateOK bool
+
+	// The rate is measured from base once that is minRateSpan old, which makes
+	// this sample the next base; until then from old, the base before it, so
+	// the rate always covers the blocks up to this sample.
+	baseBlock, oldBlock uint64
+	baseAt, oldAt       time.Time
 }
 
-// minRateSpan is the history an endpoint's block rate is measured over.
-const minRateSpan = 10 * time.Second
+// minRateSpan is the least history an endpoint's block rate is measured over.
+const minRateSpan = 5 * time.Second
 
-// recordSample stores s, deriving the endpoint's block rate from the previous
-// sample when at least minRateSpan apart and not behind it (else keeping the
-// previous rate: a load-balanced provider may answer from a node a block behind).
+// recordSample stores s with the endpoint's block rate (see blockSample). The
+// rate is kept if s is behind the sample it is measured from: a load-balanced
+// provider may answer from a node a block behind.
 func (h *HealthChecker) recordSample(s blockSample) {
+	s.baseBlock, s.baseAt, s.oldBlock, s.oldAt = s.block, s.at, s.block, s.at
 	if prev := h.sample.Load(); prev != nil {
-		if span := s.at.Sub(prev.at); span >= minRateSpan && s.block >= prev.block {
-			s.rate, s.rateOK = float64(s.block-prev.block)/span.Seconds(), true
-		} else {
-			s.rate, s.rateOK = prev.rate, prev.rateOK
+		s.rate, s.rateOK = prev.rate, prev.rateOK
+		s.oldBlock, s.oldAt = prev.baseBlock, prev.baseAt
+		if s.at.Sub(prev.baseAt) < minRateSpan {
+			s.baseBlock, s.baseAt, s.oldBlock, s.oldAt = prev.baseBlock, prev.baseAt, prev.oldBlock, prev.oldAt
+		}
+		if span := s.at.Sub(s.oldAt); span >= minRateSpan && s.block >= s.oldBlock {
+			s.rate, s.rateOK = float64(s.block-s.oldBlock)/span.Seconds(), true
 		}
 	}
 	h.sample.Store(&s)
@@ -225,8 +232,8 @@ func (h *HealthChecker) checkSolanaSlotViaWebSocket(conn *websocket.Conn) (uint6
 	if err := conn.ReadJSON(&subResp); err != nil {
 		return 0, fmt.Errorf("subscription response failed: %w", err)
 	}
-	if subResp.Error != nil {
-		return 0, fmt.Errorf("slotSubscribe RPC error: %s", subResp.Error.Message)
+	if err := subResp.Error.err(); err != nil {
+		return 0, fmt.Errorf("slotSubscribe: %w", err)
 	}
 	subID := subResp.Result
 
@@ -295,8 +302,8 @@ func wsCallString(conn *websocket.Conn, id int, method string) (string, error) {
 	if err := conn.ReadJSON(&resp); err != nil {
 		return "", fmt.Errorf("%s response failed: %w", method, err)
 	}
-	if resp.Error != nil {
-		return "", fmt.Errorf("%s RPC error: %s", method, resp.Error.Message)
+	if err := resp.Error.err(); err != nil {
+		return "", fmt.Errorf("%s: %w", method, err)
 	}
 	if resp.Result == "" {
 		return "", fmt.Errorf("%s: empty result", method)
@@ -388,14 +395,7 @@ func (h *HealthChecker) checkBlockNumber(ctx context.Context, withNetwork bool) 
 			_ = resp.Body.Close() // handshake response: nothing to read
 		}
 		if err != nil {
-			// The status says why a handshake failed (e.g. 403 IP blocked, 429 rate limited)
-			if resp != nil {
-				if resp.StatusCode == http.StatusTooManyRequests {
-					return sample, fmt.Errorf("%w (%w)", err, statusError(resp))
-				}
-				return sample, fmt.Errorf("%w (HTTP %d)", err, resp.StatusCode)
-			}
-			return sample, err
+			return sample, dialError(err, resp)
 		}
 		defer conn.Close()
 
@@ -699,13 +699,14 @@ func (h *HealthChecker) startAt(c context.Context, epoch time.Time) {
 // checkTime is when check k (from 0) is due. The schedule is fixed, not
 // restarted after each check, so endpoints with slower checks don't drift out
 // of the cycle their peers are judged in. The second check comes after
-// minRateSpan rather than a whole interval, so every endpoint has a block rate
-// early and the lag gate can judge early answers from the second cycle on.
+// twice minRateSpan rather than a whole interval, so every endpoint has a block
+// rate early, even if its first answer was slower (TLS handshake), and the lag
+// gate can judge early answers from the second cycle on.
 func checkTime(first time.Time, interval time.Duration, k int) time.Time {
 	if k == 0 {
 		return first
 	}
-	boot := min(minRateSpan, interval)
+	boot := min(2*minRateSpan, interval)
 	return first.Add(boot + time.Duration(k-1)*interval)
 }
 
@@ -830,6 +831,9 @@ func (h *HealthChecker) Taint(cfg TaintConfig) {
 // expireTaint ends a timer taint, or for probing configs keeps it (doubling
 // the wait) until a health probe succeeds. gen identifies the taint it was
 // armed for; a superseded or stopped taint is left alone.
+//
+// A probe only shows that the limit has lifted. Its block isn't judged: outside
+// a check cycle the peers' samples are stale, so the next scheduled check does.
 func (h *HealthChecker) expireTaint(cfg TaintConfig, gen uint64) {
 	if cfg.Probe {
 		ctx, cancel := context.WithTimeout(context.Background(), h.config.Timeout)

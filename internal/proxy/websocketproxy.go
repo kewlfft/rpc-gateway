@@ -16,12 +16,6 @@ const bufferSize = 16384
 // defaultPingInterval is how often both sides of a proxied WebSocket are pinged.
 const defaultPingInterval = 15 * time.Second
 
-// upstreamCloseInfo contains error and whether it's a graceful close from upstream
-type upstreamCloseInfo struct {
-	err             error
-	isGracefulClose bool
-}
-
 var upgrader = websocket.Upgrader{
 	ReadBufferSize:  bufferSize,
 	WriteBufferSize: bufferSize,
@@ -104,16 +98,15 @@ func (p *WebSocketProxy) serve(w http.ResponseWriter, r *http.Request, targetCon
 	}
 
 	// Buffer of 3 to handle errors from 2 pipes + ping goroutine without blocking
-	errCh := make(chan upstreamCloseInfo, 3)
+	errCh := make(chan error, 3)
 
 	// pipe streams each message from src to dst without buffering or parsing it.
 	pipe := func(src, dst *websocket.Conn, direction string) {
-		fail := func(what string, err error, graceful bool) {
+		fail := func(what string, err error) {
 			p.logger.Debug(direction+" "+what+" error",
 				"error", err,
-				"target_url", p.targetURL,
-				"is_close", graceful)
-			errCh <- upstreamCloseInfo{err: err, isGracefulClose: graceful}
+				"target_url", p.targetURL)
+			errCh <- err
 		}
 		for {
 			mt, reader, err := src.NextReader()
@@ -121,24 +114,21 @@ func (p *WebSocketProxy) serve(w http.ResponseWriter, r *http.Request, targetCon
 				err = src.SetReadDeadline(time.Now().Add(readTimeout))
 			}
 			if err != nil {
-				// A close frame from upstream is a graceful close to forward to the client
-				// (IsCloseError with no codes always returns false, so check the type)
-				_, isClose := errors.AsType[*websocket.CloseError](err)
-				fail("read", err, direction == "target->client" && isClose)
+				fail("read", err)
 				return
 			}
 			writer, err := dst.NextWriter(mt)
 			if err != nil {
-				fail("write", err, false)
+				fail("write", err)
 				return
 			}
 			if _, err := io.Copy(writer, reader); err != nil {
 				writer.Close()
-				fail("copy", err, false)
+				fail("copy", err)
 				return
 			}
 			if err := writer.Close(); err != nil {
-				fail("close", err, false)
+				fail("close", err)
 				return
 			}
 		}
@@ -161,39 +151,38 @@ func (p *WebSocketProxy) serve(w http.ResponseWriter, r *http.Request, targetCon
 			}
 			deadline := time.Now().Add(p.timeout)
 			if err := clientConn.WriteControl(websocket.PingMessage, nil, deadline); err != nil {
-				errCh <- upstreamCloseInfo{err: err, isGracefulClose: false}
+				errCh <- err
 				return
 			}
 			if err := targetConn.WriteControl(websocket.PingMessage, nil, deadline); err != nil {
-				errCh <- upstreamCloseInfo{err: err, isGracefulClose: false}
+				errCh <- err
 				return
 			}
 		}
 	}()
 
-	var closeInfo upstreamCloseInfo
+	var reason error
 	select {
-	case closeInfo = <-errCh:
+	case reason = <-errCh:
 	case <-kill:
-		closeInfo = upstreamCloseInfo{err: errors.New("provider unhealthy")}
-		_ = clientConn.WriteControl(websocket.CloseMessage,
-			websocket.FormatCloseMessage(websocket.CloseServiceRestart, "provider unhealthy, reconnect"), time.Now().Add(2*time.Second))
+		reason = &websocket.CloseError{Code: websocket.CloseServiceRestart, Text: "provider unhealthy, reconnect"}
 	}
-	// If upstream closed gracefully, forward a close frame to the client
-	if closeInfo.isGracefulClose {
+	// Forward upstream's close frame to the client as is (the client's own was
+	// already answered: this write is refused then). gorilla reports a dropped
+	// connection as 1006, which is never sent: the client sees a drop too
+	if ce, ok := errors.AsType[*websocket.CloseError](reason); ok && ce.Code != websocket.CloseAbnormalClosure {
 		_ = clientConn.WriteControl(websocket.CloseMessage,
-			websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(2*time.Second))
+			websocket.FormatCloseMessage(ce.Code, ce.Text), time.Now().Add(2*time.Second))
 	}
 	clientConn.Close()
 	targetConn.Close()
 	p.logger.Debug("websocket proxy terminated",
-		"reason", closeInfo.err,
-		"target_url", p.targetURL,
-		"graceful_close", closeInfo.isGracefulClose)
+		"reason", reason,
+		"target_url", p.targetURL)
 }
 
-// createNewConnection dials a new upstream WebSocket connection, or returns nil on failure.
-func (p *WebSocketProxy) createNewConnection() *websocket.Conn {
+// createNewConnection dials a new upstream WebSocket connection.
+func (p *WebSocketProxy) createNewConnection() (*websocket.Conn, error) {
 	dialer := websocket.Dialer{
 		HandshakeTimeout:  p.timeout,
 		ReadBufferSize:    bufferSize,
@@ -202,15 +191,13 @@ func (p *WebSocketProxy) createNewConnection() *websocket.Conn {
 	}
 
 	conn, resp, err := dialer.Dial(p.targetURL, nil)
-	if err != nil {
-		// The status (e.g. 403 IP blocked, 429 rate limited) says why a handshake failed
-		status := 0
-		if resp != nil {
-			status = resp.StatusCode
-			_ = resp.Body.Close()
-		}
-		p.logger.Error("failed to create new connection", "error", err, "status", status)
-		return nil
+	if resp != nil {
+		_ = resp.Body.Close() // handshake response: nothing to read
 	}
-	return conn
+	if err != nil {
+		err = dialError(err, resp)
+		p.logger.Error("failed to create new connection", "error", err)
+		return nil, err
+	}
+	return conn, nil
 }

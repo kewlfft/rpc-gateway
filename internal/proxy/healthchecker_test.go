@@ -286,11 +286,11 @@ func TestHealthCheckTaintDetailNamesTheRealRequest(t *testing.T) {
 	for _, tc := range []struct {
 		chain, conn, url, want string
 	}{
-		{"solana", "websocket", wsURL, "slotSubscribe: websocket: bad handshake (HTTP 403)"},
+		{"solana", "websocket", wsURL, "slotSubscribe: websocket: bad handshake (unexpected status code: 403)"},
 		{"solana", "http", forbidden.URL, "getSlot: "},
 		{"tron", "http", forbidden.URL, "wallet/getblock: "},
 		{"evm", "http", forbidden.URL, "eth_blockNumber: "},
-		{"evm", "websocket", wsURL, "eth_blockNumber: websocket: bad handshake (HTTP 403)"},
+		{"evm", "websocket", wsURL, "eth_blockNumber: websocket: bad handshake (unexpected status code: 403)"},
 	} {
 		var logs bytes.Buffer
 		hc := NewHealthChecker(HealthCheckerConfig{
@@ -310,6 +310,7 @@ func TestHealthCheckTaintDetailNamesTheRealRequest(t *testing.T) {
 // fail its check, not record block 0.
 func TestWebSocketEVMCheckRejectsErrorsAndEmptyResults(t *testing.T) {
 	for name, reply := range map[string]string{
+		"rate limit":  `{"jsonrpc":"2.0","id":1,"error":{"code":429,"message":"rate limit exceeded"}}`,
 		"rpc error":   `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"header not found"}}`,
 		"null result": `{"jsonrpc":"2.0","id":1,"result":null}`,
 		"empty":       `{"jsonrpc":"2.0","id":1,"result":""}`,
@@ -338,6 +339,7 @@ func TestWebSocketEVMCheckRejectsErrorsAndEmptyResults(t *testing.T) {
 			hc.CheckAndSetHealth()
 			assert.True(t, hc.IsTainted())
 			assert.Nil(t, hc.sample.Load(), "no block recorded")
+			assert.Equal(t, name == "rate limit", hc.taint.cfg.Probe, "rate-limit taint for a rate limit only")
 		})
 	}
 }
@@ -458,7 +460,7 @@ func TestCheckTimeSchedule(t *testing.T) {
 		interval time.Duration
 		want     []time.Duration // offsets from first, k = 0..3
 	}{
-		{time.Minute, []time.Duration{0, minRateSpan, minRateSpan + time.Minute, minRateSpan + 2*time.Minute}},
+		{time.Minute, []time.Duration{0, 10 * time.Second, 70 * time.Second, 130 * time.Second}},
 		{5 * time.Second, []time.Duration{0, 5 * time.Second, 10 * time.Second, 15 * time.Second}},
 	} {
 		for k, want := range tc.want {
@@ -686,4 +688,43 @@ func TestBackwardsBlockKeepsRate(t *testing.T) {
 	s := hc.sample.Load()
 	assert.True(t, s.rateOK)
 	assert.InDelta(t, 1.0, s.rate, 1e-9)
+}
+
+// The rate is known from the second check on although the first answer was
+// slower (TLS handshake), and with intervals shorter than minRateSpan too.
+func TestBlockRateIsMeasuredEarlyAndOnShortIntervals(t *testing.T) {
+	for _, tc := range []struct {
+		interval, firstLatency time.Duration
+		checks                 int
+	}{
+		{20 * time.Second, 2 * time.Second, 2},
+		{5 * time.Second, 300 * time.Millisecond, 3},
+		{time.Second, 300 * time.Millisecond, 10},
+	} {
+		hc := newCountingChecker(t, "http://unused")
+		first := time.Now()
+		for k := range tc.checks {
+			at := checkTime(first, tc.interval, k).Add(100 * time.Millisecond)
+			if k == 0 {
+				at = first.Add(tc.firstLatency)
+			}
+			hc.setBlockNumber(uint64(at.Sub(first)/time.Millisecond), at)
+		}
+		s := hc.sample.Load()
+		assert.True(t, s.rateOK, "interval %v", tc.interval)
+		assert.InDelta(t, 1000, s.rate, 1e-6, "interval %v", tc.interval)
+	}
+}
+
+// A sample taken before the base is minRateSpan old still counts its own
+// block: a rate left over from an earlier window (often 0 on a slow chain)
+// would taint a healthy endpoint that answered just before a new block.
+func TestBlockRateCoversLatestSample(t *testing.T) {
+	hc := newCountingChecker(t, "http://unused")
+	hc.setBlockNumber(100, t0)
+	hc.setBlockNumber(100, t0.Add(5*time.Second))         // rate 0
+	hc.setBlockNumber(101, t0.Add(9900*time.Millisecond)) // base only 4.9 s old
+	s := hc.sample.Load()
+	assert.True(t, s.rateOK)
+	assert.InDelta(t, 1/9.9, s.rate, 1e-9)
 }

@@ -1,11 +1,11 @@
 package errors
 
 import (
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"log/slog"
 	"net/http"
 	"strings"
-
-	jsonv2 "encoding/json/v2"
 )
 
 // WriteJSONRPCError writes an error response in JSON-RPC format and logs the error.
@@ -13,15 +13,18 @@ import (
 // bodyBytes is used to extract the request ID from the JSON-RPC request
 // providerDetails is optional diagnostic information about provider status
 func WriteJSONRPCError(w http.ResponseWriter, r *http.Request, message string, status int, bodyBytes []byte, providerDetails ...string) {
-	var requestID any
+	var requestID jsontext.Value // raw: a float64 would round large ids
 
 	// Extract request ID from body bytes if provided
 	// Media type only: "application/json; charset=utf-8" is JSON too
 	mediaType, _, _ := strings.Cut(r.Header.Get("Content-Type"), ";")
 	if len(bodyBytes) > 0 && strings.EqualFold(strings.TrimSpace(mediaType), "application/json") {
-		var req map[string]any
-		if jsonv2.Unmarshal(bodyBytes, &req) == nil && req["jsonrpc"] != nil {
-			requestID = req["id"]
+		var req struct {
+			JSONRPC jsontext.Value `json:"jsonrpc"`
+			ID      jsontext.Value `json:"id"`
+		}
+		if jsonv2.Unmarshal(bodyBytes, &req) == nil && req.JSONRPC != nil {
+			requestID = req.ID
 		}
 	}
 
@@ -43,7 +46,7 @@ func WriteJSONRPCError(w http.ResponseWriter, r *http.Request, message string, s
 		"status", status,
 		"method", r.Method,
 		"path", r.URL.Path,
-		"request_id", requestID,
+		"request_id", string(requestID),
 		"remote_addr", r.RemoteAddr,
 	}
 	if len(providerDetails) > 0 {

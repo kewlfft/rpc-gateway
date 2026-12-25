@@ -29,7 +29,7 @@ func parseHex(s string) (uint64, error) {
 	return strconv.ParseUint(s, 16, 64)
 }
 
-// rateLimitedError is a health check answered with HTTP 429, or with a
+// rateLimitedError is a health check or WebSocket dial answered with HTTP 429, or with a
 // rate-limit JSON-RPC error; wait is the provider's Retry-After hint (0 if none).
 type rateLimitedError struct{ wait time.Duration }
 
@@ -44,6 +44,17 @@ func (e *JSONRPCError) rateLimited() bool {
 	m := strings.ToLower(e.Message)
 	return e.Code == http.StatusTooManyRequests || (!strings.Contains(m, "revert") &&
 		(strings.Contains(m, "rate limit") || strings.Contains(m, "too many requests") || strings.Contains(m, "request limit reached")))
+}
+
+// err returns e as an error, a rateLimitedError if it is one; nil if e is nil.
+func (e *JSONRPCError) err() error {
+	switch {
+	case e == nil:
+		return nil
+	case e.rateLimited():
+		return fmt.Errorf("RPC error: %s: %w", e.Message, &rateLimitedError{})
+	}
+	return fmt.Errorf("RPC error: code=%d message=%s", e.Code, e.Message)
 }
 
 // rateLimitedBody reports whether a whole response body, gzipped if encoding
@@ -89,6 +100,15 @@ func statusError(resp *http.Response) error {
 	return fmt.Errorf("unexpected status code: %d", resp.StatusCode)
 }
 
+// dialError adds to a failed WebSocket dial the handshake's HTTP status, which
+// says why (e.g. 403 IP blocked, 429 rate limited); resp is nil without one.
+func dialError(err error, resp *http.Response) error {
+	if resp == nil {
+		return err
+	}
+	return fmt.Errorf("%w (%w)", err, statusError(resp))
+}
+
 // sha256PrecompileProbe is eth_call against the EVM SHA-256 precompile (0x02).
 // The precompile returns a deterministic hash of the calldata, proving the node
 // executed EVM/precompile logic — not merely stubbed eth_call or echoed input.
@@ -130,11 +150,8 @@ func performEthCallHealthCheck(ctx context.Context, client *http.Client, url str
 	if err := jsonv2.UnmarshalRead(resp.Body, &result); err != nil {
 		return fmt.Errorf("ethCallHealth: decode: %w", err)
 	}
-	if result.Error.rateLimited() {
-		return fmt.Errorf("ethCallHealth: %s: %w", result.Error.Message, &rateLimitedError{})
-	}
-	if result.Error != nil {
-		return fmt.Errorf("ethCallHealth: rpc error: code=%d message=%s", result.Error.Code, result.Error.Message)
+	if err := result.Error.err(); err != nil {
+		return fmt.Errorf("ethCallHealth: %w", err)
 	}
 	if result.Result == nil || result.Result == "" {
 		return fmt.Errorf("ethCallHealth: empty result")

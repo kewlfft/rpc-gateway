@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -8,6 +9,8 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // TestWebSocketProxy_PipesBothWaysAndForwardsClose checks that messages pass through
@@ -80,4 +83,61 @@ func TestWebSocketProxy_PipesBothWaysAndForwardsClose(t *testing.T) {
 	if !websocket.IsCloseError(err, websocket.CloseNormalClosure) {
 		t.Fatalf("expected normal close from upstream, got %v", err)
 	}
+}
+
+// Upstream's close code and reason reach the client; a dropped connection
+// reaches it as a drop (1006), not as a normal close.
+func TestWebSocketForwardsCloseCode(t *testing.T) {
+	for name, tc := range map[string]struct {
+		frame []byte // nil: drop the connection
+		code  int
+		text  string
+	}{
+		"restart":  {websocket.FormatCloseMessage(1012, "restarting"), 1012, "restarting"},
+		"app code": {websocket.FormatCloseMessage(4001, "quota"), 4001, "quota"},
+		"no code":  {[]byte{}, 1005, ""},
+		"drop":     {nil, 1006, io.ErrUnexpectedEOF.Error()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+				if err != nil {
+					return
+				}
+				defer conn.Close()
+				if tc.frame != nil {
+					_ = conn.WriteControl(websocket.CloseMessage, tc.frame, time.Now().Add(time.Second))
+				}
+			}))
+			defer up.Close()
+			client, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(wsGateway(t, up.URL).URL, "http"), nil)
+			require.NoError(t, err)
+			defer client.Close()
+			_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
+			_, _, err = client.ReadMessage()
+			assert.Equal(t, &websocket.CloseError{Code: tc.code, Text: tc.text}, err)
+		})
+	}
+}
+
+// A 429 on a live WebSocket dial gets the probed rate-limit taint, for as long
+// as the provider asks.
+func TestWebSocketDial429GetsRateLimitTaint(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Retry-After", "45")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer up.Close()
+	p := newTestProxy(t, "", NodeProviderConfig{Name: "p", Connection: ConnectionConfig{
+		WebSocket: WebSocketConnection{URL: "ws" + strings.TrimPrefix(up.URL, "http")},
+	}})
+	gw := httptest.NewServer(p)
+	defer gw.Close()
+	_, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(gw.URL, "http"), nil)
+	require.Error(t, err)
+	hc := p.targets[0].wsChecker
+	hc.mu.Lock()
+	defer hc.mu.Unlock()
+	assert.True(t, hc.taint.cfg.Probe)
+	assert.Equal(t, 45*time.Second, hc.taint.waitTime)
 }

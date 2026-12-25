@@ -47,7 +47,8 @@ func CreateOptimizedHTTPClient(key string, timeout time.Duration) *http.Client {
 			MaxIdleConnsPerHost:   64,
 			IdleConnTimeout:       90 * time.Second,
 			ResponseHeaderTimeout: timeout,
-			DisableCompression:    true, // forward gzip as-is instead of auto-decompressing
+			TLSHandshakeTimeout:   timeout, // the dial outlives its request, so a hung one would leak
+			DisableCompression:    true,    // forward gzip as-is instead of auto-decompressing
 			ForceAttemptHTTP2:     true,
 			// Ping an HTTP/2 connection idle for timeout and drop it if the ping goes
 			// unanswered (15 s default): without this a connection dead after a

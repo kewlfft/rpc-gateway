@@ -641,3 +641,33 @@ func TestUnconfirmedLeaderIsLoggedOnce(t *testing.T) {
 	}
 	assert.Equal(t, 2, warnings())
 }
+
+// A provider whose own endpoints disagree votes for both networks: two strict
+// majorities are a conflict, not a pick by map order. A majority of the other
+// providers still settles it.
+func TestSplitProviderIsAConflictUnlessOutvoted(t *testing.T) {
+	split := httpTarget("split", "http://s")
+	split.Connection.WebSocket.URL = "ws://s"
+	for _, others := range [][]string{nil, {"a", "b"}} {
+		config := createConfig()
+		config.Path, config.Logger = t.Name(), quietLogger
+		config.Targets = []NodeProviderConfig{split}
+		for _, n := range others {
+			config.Targets = append(config.Targets, httpTarget(n, "http://"+n))
+		}
+		hcm, err := NewHealthCheckManager(config)
+		require.NoError(t, err)
+		t.Cleanup(hcm.Stop)
+		for _, c := range hcm.checkers {
+			c.setNetwork("1")
+		}
+		ws := hcm.GetHealthChecker("split", "websocket")
+		ws.setNetwork("137")
+		hcm.lagMu.Lock()
+		conflict := hcm.checkNetworks()
+		hcm.lagMu.Unlock()
+		assert.Equal(t, others == nil, conflict)
+		assert.Equal(t, others != nil, ws.wrongChain.Load())
+		assert.False(t, hcm.GetHealthChecker("split", "http").wrongChain.Load())
+	}
+}

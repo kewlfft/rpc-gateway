@@ -127,14 +127,16 @@ func withoutHopByHop(h http.Header) http.Header {
 
 // isClientError reports whether an upstream status most likely reflects a bad
 // request rather than a bad provider. Such responses fail over without tainting.
-// On Tron the client's path is forwarded, so a 404 is a mistyped path.
+// A 401 or 403 may be about a method outside the provider's plan; a dead key or
+// a blocked IP fails the health checks too, which taint for it. On Tron the
+// client's path is forwarded, so a 404 is a mistyped path.
 func (p *Proxy) isClientError(status int) bool {
 	switch status {
 	case http.StatusNotFound:
 		return p.chainType == "tron"
-	case http.StatusBadRequest, http.StatusMethodNotAllowed, http.StatusRequestEntityTooLarge,
-		http.StatusRequestURITooLong, http.StatusUnsupportedMediaType,
-		http.StatusUnprocessableEntity, http.StatusRequestHeaderFieldsTooLarge:
+	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden,
+		http.StatusMethodNotAllowed, http.StatusRequestEntityTooLarge, http.StatusRequestURITooLong,
+		http.StatusUnsupportedMediaType, http.StatusUnprocessableEntity, http.StatusRequestHeaderFieldsTooLarge:
 		return true
 	}
 	return false
@@ -575,10 +577,14 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 			// Dial upstream BEFORE upgrading (the upgrade commits the HTTP response),
 			// so a failed dial can still fail over to the next provider
-			targetConn := wsProxy.createNewConnection()
-			if targetConn == nil {
+			targetConn, err := wsProxy.createNewConnection()
+			if err != nil {
 				if hc := target.HealthChecker(connType); hc != nil {
-					hc.TaintHTTP()
+					if rl, ok := errors.AsType[*rateLimitedError](err); ok {
+						hc.TaintRateLimited(rl.wait)
+					} else {
+						hc.TaintHTTP()
+					}
 				}
 				p.logger.Debug("WebSocket connection failed, trying next provider",
 					"failed_provider", name,

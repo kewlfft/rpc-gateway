@@ -43,7 +43,7 @@ proxies:
   - `timeout`: Health check timeout, and how long a provider may take to start responding (send response headers). Response bodies may stream for as long as needed, but a provider that sends nothing for longer than `timeout` mid-response is cut off
   - `healthChecks`: Health check configuration
     - `interval`: How often to perform health checks (required)
-    - `blockDiffThreshold`: Maximum allowed block difference between providers
+    - `blockDiffThreshold`: Maximum allowed block difference between providers (default 0: one block behind taints)
   - `targets`: List of RPC providers
     - `name`: Provider identifier
     - `connection.http.url`: Provider's HTTP URL
@@ -56,17 +56,14 @@ The gateway performs health checks on each RPC provider:
 2. `eth_call` check: Verifies the provider executes EVM code (SHA-256 precompile), every second cycle
 
 A provider is marked as unhealthy if:
-- Any health check fails
+- Any health check fails, or gets no answer within the configured timeout
 - Its block number is more than `blockDiffThreshold` behind the highest block of the same check cycle (allowing for blocks produced while the other providers were still answering). With three providers or more, the highest block counts only if another provider is within `blockDiffThreshold` of it: a provider further ahead of all the others (possibly reporting a bogus block) is set aside, neither trusted nor tainted, and the others are judged against the highest block among themselves
 
-A provider marked unhealthy by health checks comes back only after a scheduled check passes once its backoff (30 s, doubling up to 20 min) has elapsed. Failed live requests taint for a short time (10–60 s); a request that times out or gets a 5xx may be at fault itself (a heavy trace), so failover stops after two such failures, only the first provider it fails on is counted, and that provider is tainted once three requests in a row have failed on it that way; connection errors taint at once, and rate-limited (HTTP 429) providers, whether limited on a live request or a health check, recover through a probe.
+A provider marked unhealthy by health checks comes back only after a scheduled check passes once its backoff (30 s, doubling up to 20 min) has elapsed. Failed live requests taint for a short time (10–60 s); a request that times out or gets a 5xx may be at fault itself (a heavy trace), so failover stops after two such failures, only the first provider it fails on is counted, and that provider is tainted once three requests in a row have failed on it that way; connection errors taint at once, a request the provider refuses (400, 401, 403...) fails over without tainting, as it may be outside that provider's plan, and rate-limited (HTTP 429) providers, whether limited on a live request or a health check, recover through a probe.
 
 Checks of a path run on a fixed schedule (the second one 10 s after the first, so block rates are known early), keeping all its providers in the same cycle however long each takes to answer. When a provider's WebSocket endpoint is found lagging or on the wrong chain, its open WebSocket sessions are closed with code 1012 (service restart) so clients reconnect to a healthy provider. Other taints (a failed check, a failed live request, a 429) only steer new connections away: they say nothing about the open sessions, which end by their own ping timeout if the provider is dead. If every provider of a path is tainted at once, which more likely means a problem on the gateway's side, the tainted ones are still tried as a last resort.
 
 All endpoints of a path must report the same network fingerprint. An endpoint off the network reported by a majority of providers (a misconfigured URL, or a testnet such as Solana devnet or Tron Nile) is excluded, with a warning; each provider votes once, however many endpoints it has. If they disagree with no majority, the gateway logs an error listing each endpoint's network and answers 503 for that path until the wrong URL is removed from the config.
-- The provider fails to respond within the configured timeout
-
-A provider is marked as healthy again as soon as it passes a health check.
 
 ## Building
 
