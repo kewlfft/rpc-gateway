@@ -14,6 +14,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -74,6 +75,13 @@ func (r *RPCGateway) Stop() {
 			slog.Error("error stopping rpc-gateway server", "error", err)
 		}
 	}
+
+	// Shutdown leaves WebSockets alone: tell their clients to reconnect
+	var wg sync.WaitGroup
+	for _, p := range r.proxies {
+		wg.Go(p.CloseWebSockets)
+	}
+	wg.Wait()
 
 	// Stop health check managers last
 	for _, p := range r.proxies {
@@ -140,6 +148,19 @@ func validURL(raw, scheme string) bool {
 	return raw == "" || (err == nil && u.Host != "" && (u.Scheme == scheme || u.Scheme == scheme+"s"))
 }
 
+// newLogger logs JSON to stderr, with times in UTC.
+func newLogger(level slog.Level) *slog.Logger {
+	return slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{
+		Level: level,
+		ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
+			if a.Key == slog.TimeKey {
+				a.Value = slog.TimeValue(a.Value.Time().UTC())
+			}
+			return a
+		},
+	}))
+}
+
 func NewRPCGateway(config Config) (*RPCGateway, error) {
 	// Set log level based on LOG_LEVEL environment variable
 	logLevelStr := strings.ToLower(os.Getenv("LOG_LEVEL"))
@@ -160,23 +181,10 @@ func NewRPCGateway(config Config) (*RPCGateway, error) {
 
 	proxies := make(map[string]*proxy.Proxy, len(config.Proxies))
 
-	logger := slog.New(
-		slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{
-			Level: logLevel,
-			ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
-				// Convert time to UTC
-				if a.Key == slog.TimeKey {
-					return slog.Attr{
-						Key:   a.Key,
-						Value: slog.TimeValue(a.Value.Time().UTC()),
-					}
-				}
-				return a
-			},
-		}))
-
-	// Log the configured log level using default logger so it always appears
-	slog.Info("configured log level", "level", logLevel.String(), "LOG_LEVEL", os.Getenv("LOG_LEVEL"))
+	logger := newLogger(logLevel)
+	// The gateway's own start and stop lines always appear
+	slog.SetDefault(newLogger(min(logLevel, slog.LevelInfo)))
+	slog.Info("configured log level", "configured", logLevel.String(), "LOG_LEVEL", os.Getenv("LOG_LEVEL"))
 
 	// Create health check managers and proxies for each proxy config
 	for i, proxyConfig := range config.Proxies {
@@ -255,6 +263,7 @@ func NewRPCGateway(config Config) (*RPCGateway, error) {
 			ReadTimeout:       serverReadTimeout,
 			ReadHeaderTimeout: serverReadHeaderTimeout,
 			IdleTimeout:       serverIdleTimeout,
+			ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelError),
 		},
 	}, nil
 }

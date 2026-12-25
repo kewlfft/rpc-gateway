@@ -5,10 +5,14 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 )
+
+// webSocketStagger is how long after a path's HTTP checks its WebSocket ones start.
+const webSocketStagger = 500 * time.Millisecond
 
 // HealthCheckManager manages health checks for multiple node providers
 type HealthCheckManager struct {
@@ -61,7 +65,7 @@ func NewHealthCheckManager(config Config) (*HealthCheckManager, error) {
 			// Stagger paths by 1 s each so their checks don't all fire at once
 			initialDelay := time.Duration(config.PathIndex) * time.Second
 			if conn.connType == "websocket" {
-				initialDelay += 500 * time.Millisecond // Stagger WebSocket after HTTP checks
+				initialDelay += webSocketStagger
 			}
 
 			checker := NewHealthChecker(HealthCheckerConfig{
@@ -78,6 +82,8 @@ func NewHealthCheckManager(config Config) (*HealthCheckManager, error) {
 			})
 
 			checker.SetBlockNumberUpdateCallback(func() { hcm.checkBlockLag(time.Now()) })
+			checker.peerInService = func() bool { return hcm.peerInService(checker) }
+			checker.onTaintLifted = hcm.closeLaggingSessions
 
 			checkers = append(checkers, checker)
 			hcm.checkerMap[target.Name+":"+conn.connType] = checker
@@ -110,6 +116,30 @@ func (h *HealthCheckManager) GetHealthChecker(name string, connectionType string
 	return h.checkerMap[name+":"+connectionType]
 }
 
+// peerInService reports whether another endpoint of c's connection type is in service.
+func (h *HealthCheckManager) peerInService(c *HealthChecker) bool {
+	return slices.ContainsFunc(h.checkers, func(o *HealthChecker) bool {
+		return o != c && o.config.ConnectionType == c.config.ConnectionType && o.IsHealthy()
+	})
+}
+
+// closeLaggingSessions ends the sessions open on lagging endpoints, which feed
+// them stale data, if another endpoint is in service: else they would only come
+// back. It runs whenever either may have changed. Other taints say nothing about
+// open sessions: a failed check is about a new connection (a provider may refuse
+// those while serving the open ones), and a session whose upstream is dead ends
+// by its own ping timeout.
+func (h *HealthCheckManager) closeLaggingSessions() {
+	if h.ChainConflict() {
+		return // the path refuses reconnections
+	}
+	for _, c := range h.checkers {
+		if c.onUnhealthy != nil && c.lagging() && h.peerInService(c) {
+			c.onUnhealthy()
+		}
+	}
+}
+
 // checkBlockLag taints every endpoint whose latest block is more than
 // BlockDiffThreshold behind the reference block of the current check cycle.
 //
@@ -136,7 +166,7 @@ func (h *HealthCheckManager) checkBlockLag(now time.Time) {
 	if h.checkNetworks() {
 		return // blocks of different chains can't be compared
 	}
-	window := h.timeout + time.Second // covers one cycle: 500 ms WS stagger + response time
+	window := h.timeout + time.Second // covers one cycle: the WebSocket stagger + response time
 	fresh := make([]*HealthChecker, 0, len(h.checkers))
 	samples := make([]blockSample, 0, len(h.checkers))
 	providers := make(map[string]struct{}, len(h.checkers))
@@ -227,6 +257,7 @@ func (h *HealthCheckManager) checkBlockLag(now time.Time) {
 			))
 		}
 	}
+	h.closeLaggingSessions() // once all are tainted: another lagging one is no alternative
 }
 
 // lag reports whether s is more than BlockDiffThreshold behind ref, allowing

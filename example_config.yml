@@ -5,12 +5,12 @@ port: 4000 # port for RPC gateway
 randomizeProviders: true # randomize the order of providers at startup for all proxies
 
 proxies:
-  - path: "eth" # directory path for the proxy (e.g. http://localhost:3000/eth)
+  - path: "eth" # directory path for the proxy (e.g. http://localhost:4000/eth)
     timeout: "1s" # health checks, and time for a provider to start responding or stall mid-response
     healthChecks:
       interval: "60s" # how often to do healthchecks
       blockDiffThreshold: 2 # maximum allowed block difference between providers
-    targets: # the order here determines the failover order
+    targets: # the failover order, unless randomizeProviders is set
       - name: "drpc"
         connection:
           http:

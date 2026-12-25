@@ -299,6 +299,7 @@ func TestChainIDConflictStopsThePath(t *testing.T) {
 	// Endpoints agreeing again (here: the wrong one re-reads its chain ID on
 	// recovery) serve the path again
 	ups["wrong"].chainID.Store(1)
+	wrong.config.Timeout = 200 * time.Millisecond // a recovering endpoint waits this long for its peers
 	wrong.TaintHealthCheck("test")
 	makeDue(wrong)
 	wrong.CheckAndSetHealth()
@@ -572,6 +573,7 @@ func TestLaggingEndpointStaysOutOnRecheck(t *testing.T) {
 			hcm := newUpstreamManager(t, map[string]*evmUpstream{"lead": newEVMUpstream(t, 1000, 1), "lag": lagUp})
 			hcm.GetHealthChecker("lead", "http").setBlockNumber(995, time.Now().Add(-time.Minute)) // Ethereum pace
 			lag := hcm.GetHealthChecker("lag", "http")
+			lag.config.Timeout = 200 * time.Millisecond // a recovering endpoint waits this long for its peers
 			lag.TaintHealthCheck("block lag")
 			makeDue(lag)
 

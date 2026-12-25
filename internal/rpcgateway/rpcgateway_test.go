@@ -1,12 +1,15 @@
 package rpcgateway
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/kewlfft/rpc-gateway/internal/proxy"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -176,5 +179,44 @@ func TestConfigValidation(t *testing.T) {
 			_, err := NewRPCGateway(c)
 			require.ErrorContains(t, err, tc.want)
 		})
+	}
+}
+
+// Stopping the gateway tells WebSocket clients to reconnect, and waits for it.
+func TestStopClosesWebSockets(t *testing.T) {
+	upgrader := websocket.Upgrader{}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if conn, err := upgrader.Upgrade(w, r, nil); err == nil {
+			_, _, _ = conn.ReadMessage()
+			_ = conn.Close()
+		}
+	}))
+	t.Cleanup(upstream.Close)
+	config := Config{Port: "0", Proxies: []ProxyConfig{{
+		Path: "ws", Timeout: "1s", HealthChecks: proxy.HealthCheckConfig{Interval: time.Minute},
+		Targets: []proxy.NodeProviderConfig{{Name: "p", Connection: proxy.ConnectionConfig{
+			WebSocket: proxy.WebSocketConnection{URL: "ws" + strings.TrimPrefix(upstream.URL, "http")},
+		}}},
+	}}}
+	gateway, err := NewRPCGateway(config)
+	require.NoError(t, err)
+	front := httptest.NewServer(gateway.server.Handler)
+	t.Cleanup(front.Close)
+	client, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(front.URL, "http")+"/ws", nil)
+	require.NoError(t, err)
+	defer client.Close()
+
+	closed := make(chan error, 1)
+	go func() {
+		_, _, err := client.ReadMessage()
+		closed <- err
+	}()
+	time.Sleep(50 * time.Millisecond) // the session is registered
+	gateway.Stop()
+	select {
+	case err := <-closed:
+		assert.True(t, websocket.IsCloseError(err, websocket.CloseServiceRestart), "%v", err)
+	case <-time.After(time.Second):
+		t.Error("session still open")
 	}
 }

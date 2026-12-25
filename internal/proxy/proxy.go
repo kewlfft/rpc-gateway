@@ -12,9 +12,11 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -68,7 +70,7 @@ func NewProxy(config Config) (*Proxy, error) {
 		p.SetHealthCheckers(hcm.GetHealthChecker(target.Name, "http"), wsChecker)
 		if ws := p.GetWebSocketProxy(); ws != nil && wsChecker != nil {
 			wsChecker.SetUnhealthyCallback(func() {
-				if n := ws.CloseSessions(); n > 0 {
+				if n := len(ws.closeSessions()); n > 0 {
 					config.Logger.Info("closed websocket sessions of unhealthy provider",
 						"path", config.Path, "name", target.Name, "sessions", n)
 				}
@@ -250,7 +252,7 @@ type requestState struct {
 // expensive requests can't take healthy providers out. The count moves only
 // from the attempt's snapshot of it, so failures of overlapping requests
 // count once, and a success during the attempt usually voids its failure.
-// Connection errors say something about the provider and always taint.
+// Connection errors, timeouts included, say something about the provider and always taint.
 func (p *Proxy) handleProviderFailure(target *NodeProvider, r *http.Request, rs *requestState, suspect bool, start time.Time, statusCode int, err error) {
 	name := target.Name()
 	duration := time.Since(start).Milliseconds()
@@ -384,10 +386,14 @@ func (p *Proxy) forwardRequest(w http.ResponseWriter, r *http.Request, rs *reque
 	defer cancel(nil)
 	timer := time.AfterFunc(p.timeout, func() { cancel(errUpstreamTimeout) })
 	defer timer.Stop()
+	var connected atomic.Bool
+	traced := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn: func(httptrace.GotConnInfo) { connected.Store(true) },
+	})
 
 	// Create request with proper URL using the new context
 	// urlPath is a configured provider's URL (plus, on Tron, the client's path)
-	req, err := http.NewRequestWithContext(ctx, r.Method, urlPath, bytes.NewReader(body)) //nolint:gosec // see above
+	req, err := http.NewRequestWithContext(traced, r.Method, urlPath, bytes.NewReader(body)) //nolint:gosec // see above
 	if err != nil {
 		p.logger.Error("Failed to create request",
 			"error", err,
@@ -433,6 +439,7 @@ func (p *Proxy) forwardRequest(w http.ResponseWriter, r *http.Request, rs *reque
 				"error", err,
 				"url", urlPath,
 				"method", r.Method,
+				"connected", connected.Load(),
 				"timeout", p.timeout)
 		} else {
 			p.logger.Error("Request failed",
@@ -440,7 +447,9 @@ func (p *Proxy) forwardRequest(w http.ResponseWriter, r *http.Request, rs *reque
 				"url", urlPath,
 				"method", r.Method)
 		}
-		p.handleProviderFailure(target, r, rs, timedOut, start, http.StatusServiceUnavailable, err)
+		// Without a connection, the request can't be what took too long
+		suspect := timedOut && connected.Load()
+		p.handleProviderFailure(target, r, rs, suspect, start, http.StatusServiceUnavailable, err)
 		return forwardRetry
 	}
 	defer resp.Body.Close()
@@ -602,6 +611,8 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 		// Client gone: don't fail over (or taint) on its behalf
 		if i > 0 && r.Context().Err() != nil {
+			// It may have closed its sending side only, and still read the answer
+			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
 
@@ -692,6 +703,19 @@ func (p *Proxy) GetHealthCheckManager() *HealthCheckManager {
 	return p.hcm
 }
 
+// CloseWebSockets ends the path's open WebSocket sessions and waits for their end.
+func (p *Proxy) CloseWebSockets() {
+	var closing []*wsSession
+	for _, target := range p.targets {
+		if ws := target.GetWebSocketProxy(); ws != nil {
+			closing = append(closing, ws.closeSessions()...)
+		}
+	}
+	for _, s := range closing {
+		<-s.done
+	}
+}
+
 // GetChainType returns the chain type of the proxy
 func (p *Proxy) GetChainType() string {
 	return p.chainType
@@ -742,7 +766,7 @@ func (p *Proxy) collectProviderDetails(connType string) []string {
 		case checker.wrongChain.Load():
 			providerDetails[i] = name + ":wrong_chain"
 		default:
-			providerDetails[i] = name + ":unknown"
+			providerDetails[i] = name + ":healthy"
 		}
 	}
 	return providerDetails

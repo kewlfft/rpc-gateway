@@ -16,15 +16,16 @@ func WriteJSONRPCError(w http.ResponseWriter, r *http.Request, message string, s
 	var requestID jsontext.Value // raw: a float64 would round large ids
 
 	// Extract request ID from body bytes if provided
-	// Media type only: "application/json; charset=utf-8" is JSON too
-	mediaType, _, _ := strings.Cut(r.Header.Get("Content-Type"), ";")
-	if len(bodyBytes) > 0 && strings.EqualFold(strings.TrimSpace(mediaType), "application/json") {
+	if len(bodyBytes) > 0 {
 		var req struct {
 			JSONRPC jsontext.Value `json:"jsonrpc"`
 			ID      jsontext.Value `json:"id"`
 		}
-		if jsonv2.Unmarshal(bodyBytes, &req) == nil && req.JSONRPC != nil {
-			requestID = req.ID
+		if jsonv2.Unmarshal(bodyBytes, &req, jsontext.AllowDuplicateNames(true)) == nil && req.JSONRPC != nil {
+			// Of the types JSON-RPC allows; an object could fail to be written back
+			if k := req.ID.Kind(); k == '"' || k == '0' {
+				requestID = req.ID
+			}
 		}
 	}
 
@@ -40,12 +41,13 @@ func WriteJSONRPCError(w http.ResponseWriter, r *http.Request, message string, s
 		},
 	})
 
-	// Log the error with relevant context
+	// Log the error with relevant context. The gateway trims the path of r.URL
+	path, _, _ := strings.Cut(r.RequestURI, "?")
 	logAttrs := []any{
 		"message", message,
 		"status", status,
 		"method", r.Method,
-		"path", r.URL.Path,
+		"path", path,
 		"request_id", string(requestID),
 		"remote_addr", r.RemoteAddr,
 	}

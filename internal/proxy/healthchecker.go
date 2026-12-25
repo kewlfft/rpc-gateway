@@ -76,7 +76,7 @@ type TaintConfig struct {
 	Wait              time.Duration // optional provider hint (Retry-After); overrides backoff
 	Probe             bool          // on expiry, untaint only if a health probe succeeds
 	Recheck           bool          // no timer: lifted only by a passing scheduled check after the wait
-	CloseSessions     bool          // what open sessions receive is stale: end them (see onUnhealthy)
+	CloseSessions     bool          // block lag: what open sessions receive is stale (see closeLaggingSessions)
 }
 
 var (
@@ -194,6 +194,11 @@ type HealthChecker struct {
 	// Called when what the endpoint serves is judged wrong (block lag or
 	// wrong chain), to end sessions open on it; set before Start
 	onUnhealthy func()
+	// Whether another endpoint of the path and connection type is in service;
+	// set by the manager
+	peerInService func() bool
+	// Called after a taint is lifted; set by the manager
+	onTaintLifted func()
 	// Consecutive live requests that timed out or got a 5xx; see Proxy.handleProviderFailure
 	suspectFailures atomic.Uint32
 }
@@ -203,11 +208,12 @@ func NewHealthChecker(config HealthCheckerConfig) *HealthChecker {
 	config.ConnectionType = cmp.Or(config.ConnectionType, "http")
 
 	// Share the same connection pool as user requests for this proxy path
-	httpClient := CreateOptimizedHTTPClient("proxy-"+config.Path, config.Timeout)
+	httpClient := CreateOptimizedHTTPClient(config.Path, config.Timeout)
 
 	h := &HealthChecker{
-		config:     config,
-		httpClient: httpClient,
+		config:        config,
+		httpClient:    httpClient,
+		peerInService: func() bool { return true },
 		taint: TaintState{
 			waitTime: healthCheckTaintConfig.InitialWaitTime,
 		},
@@ -223,11 +229,11 @@ func NewHealthChecker(config HealthCheckerConfig) *HealthChecker {
 }
 
 // checkSolanaSlotViaWebSocket performs Solana slot subscription via WebSocket
-func (h *HealthChecker) checkSolanaSlotViaWebSocket(conn *websocket.Conn) (uint64, error) {
+func (h *HealthChecker) checkSolanaSlotViaWebSocket(conn *websocket.Conn) (blockSample, error) {
 	if err := conn.WriteJSON(map[string]any{
 		"jsonrpc": "2.0", "id": 1, "method": "slotSubscribe", "params": []any{},
 	}); err != nil {
-		return 0, fmt.Errorf("slotSubscribe failed: %w", err)
+		return blockSample{}, fmt.Errorf("slotSubscribe failed: %w", err)
 	}
 
 	var subResp struct {
@@ -235,35 +241,37 @@ func (h *HealthChecker) checkSolanaSlotViaWebSocket(conn *websocket.Conn) (uint6
 		Error  *JSONRPCError
 	}
 	if err := conn.ReadJSON(&subResp); err != nil {
-		return 0, fmt.Errorf("subscription response failed: %w", err)
+		return blockSample{}, fmt.Errorf("subscription response failed: %w", err)
 	}
 	if err := subResp.Error.err(); err != nil {
-		return 0, fmt.Errorf("slotSubscribe: %w", err)
+		return blockSample{}, fmt.Errorf("slotSubscribe: %w", err)
 	}
 	subID := subResp.Result
 
 	var msg map[string]any
 	if err := conn.ReadJSON(&msg); err != nil {
 		if websocket.IsUnexpectedCloseError(err) {
-			return 0, fmt.Errorf("websocket closed unexpectedly: %w", err)
+			return blockSample{}, fmt.Errorf("websocket closed unexpectedly: %w", err)
 		}
 		if errors.Is(err, websocket.ErrCloseSent) {
-			return 0, fmt.Errorf("websocket close sent: %w", err)
+			return blockSample{}, fmt.Errorf("websocket close sent: %w", err)
 		}
-		return 0, fmt.Errorf("slot notification failed: %w", err)
+		return blockSample{}, fmt.Errorf("slot notification failed: %w", err)
 	}
 
 	method, _ := msg["method"].(string)
 	if method != "slotNotification" {
-		return 0, fmt.Errorf("unexpected notification method: %s", method)
+		return blockSample{}, fmt.Errorf("unexpected notification method: %s", method)
 	}
 
 	params, _ := msg["params"].(map[string]any)
 	result, _ := params["result"].(map[string]any)
 	slot, ok := result["slot"].(float64)
 	if !ok {
-		return 0, fmt.Errorf("invalid slot format")
+		return blockSample{}, fmt.Errorf("invalid slot format")
 	}
+
+	sample := blockSample{block: uint64(slot), at: time.Now()}
 
 	// Unsubscribe
 	_ = conn.WriteJSON(map[string]any{
@@ -271,7 +279,7 @@ func (h *HealthChecker) checkSolanaSlotViaWebSocket(conn *websocket.Conn) (uint6
 	})
 	_ = conn.ReadJSON(&map[string]any{}) // discard response
 
-	return uint64(slot), nil
+	return sample, nil
 }
 
 // Network returns the endpoint's network fingerprint: the chain ID on EVM, the
@@ -355,11 +363,11 @@ func (h *HealthChecker) fetchHexResult(ctx context.Context, method string) (uint
 	}
 	result, ok := rpcResp.Result.(string)
 	if !ok {
-		return 0, fmt.Errorf("invalid result type for %s", method)
+		return 0, errors.New("invalid result type")
 	}
 	v, err := parseHex(result)
 	if err != nil {
-		return 0, fmt.Errorf("%s: invalid result %q: %w", method, result, err)
+		return 0, fmt.Errorf("invalid result %q: %w", result, err)
 	}
 	return v, nil
 }
@@ -412,8 +420,7 @@ func (h *HealthChecker) checkBlockNumber(ctx context.Context, withNetwork bool) 
 		_ = conn.SetReadDeadline(deadline)
 
 		if h.config.ChainType == "solana" {
-			sample.block, err = h.checkSolanaSlotViaWebSocket(conn)
-			sample.at = time.Now()
+			sample, err = h.checkSolanaSlotViaWebSocket(conn)
 		} else {
 			sample, err = h.checkEVMBlockNumberViaWebSocket(conn, withNetwork)
 		}
@@ -437,7 +444,7 @@ func (h *HealthChecker) checkBlockNumber(ctx context.Context, withNetwork bool) 
 		if withNetwork {
 			rpcResp, err := h.makeJSONRPCCall(ctx, "getGenesisHash", []any{})
 			if err != nil {
-				return sample, err
+				return sample, fmt.Errorf("getGenesisHash: %w", err)
 			}
 			genesis, _ := rpcResp.Result.(string)
 			if genesis == "" {
@@ -501,7 +508,7 @@ func (h *HealthChecker) checkBlockNumber(ctx context.Context, withNetwork bool) 
 		if withNetwork {
 			id, err := h.fetchHexResult(ctx, "eth_chainId")
 			if err != nil {
-				return sample, err
+				return sample, fmt.Errorf("eth_chainId: %w", err)
 			}
 			h.setNetwork(strconv.FormatUint(id, 10))
 		}
@@ -576,12 +583,13 @@ func (h *HealthChecker) Check() (block uint64, network string, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), h.config.Timeout)
 	defer cancel()
 	sample, err := h.checkBlockNumber(ctx, true)
-	if err == nil { // with its own timeout, as in checkAndSetEthCallHealth
-		ctx, cancel := context.WithTimeout(context.Background(), h.config.Timeout)
-		defer cancel()
-		err = h.checkEthCall(ctx)
+	if err != nil {
+		return 0, h.Network(), fmt.Errorf("%s: %w", h.blockCheckMethod(), err)
 	}
-	return sample.block, h.Network(), err
+	// With its own timeout, as in checkAndSetEthCallHealth
+	ctx, cancel = context.WithTimeout(context.Background(), h.config.Timeout)
+	defer cancel()
+	return sample.block, h.Network(), h.checkEthCall(ctx)
 }
 
 // CheckAndSetHealth makes the following calls
@@ -598,7 +606,13 @@ func (h *HealthChecker) Check() (block uint64, network string, err error) {
 // alongside its peers instead of coming back unverified when a timer expires.
 // Endpoints under a short HTTP taint are still checked, so a dead one gets the
 // long health-check taint; rate-limited ones skip checks and recover by probe.
+//
+// With no other endpoint of the path in service, the backoff is waived: its
+// aim is to spare a failing endpoint while others serve.
 func (h *HealthChecker) CheckAndSetHealth() {
+	if !h.peerInService() {
+		h.waiveBackoff()
+	}
 	if h.skipCheck(time.Now()) {
 		return
 	}
@@ -612,7 +626,30 @@ func (h *HealthChecker) CheckAndSetHealth() {
 	if !h.checkAndSetEthCallHealth(recovering) {
 		return
 	}
+	if recovering && h.awaitsRecheck() {
+		// Until its peers have answered too, the lag gate can't tell that it is
+		// behind: it re-arms the taint then
+		time.Sleep(h.config.Timeout + webSocketStagger)
+	}
 	h.liftRecheckTaint()
+}
+
+// awaitsRecheck reports whether only a passing check lifts the current taint.
+func (h *HealthChecker) awaitsRecheck() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.isTainted.Load() && h.taint.cfg.Recheck
+}
+
+// waiveBackoff makes a recheck taint due now, and its backoff start over: these
+// more frequent checks would soon grow it to the maximum, which the endpoint
+// would have to wait out once a peer is back.
+func (h *HealthChecker) waiveBackoff() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.isTainted.Load() && h.taint.cfg.Recheck {
+		h.taint.until, h.taint.waitTime = time.Now(), 0
+	}
 }
 
 // skipCheck reports whether the scheduled check is skipped: a probing taint
@@ -834,14 +871,6 @@ func (h *HealthChecker) Taint(cfg TaintConfig) {
 		logArgs = append(logArgs, "detail", cfg.Detail)
 	}
 	h.config.Logger.Info("provider tainted", logArgs...)
-
-	// A lagging endpoint feeds its open sessions stale data. Other taints say
-	// nothing about them: a failed check is about a new connection (a provider
-	// may refuse those while serving the open ones), and a session whose
-	// upstream is dead ends by its own ping timeout
-	if cfg.CloseSessions && h.onUnhealthy != nil {
-		h.onUnhealthy()
-	}
 }
 
 // expireTaint ends a timer taint, or for probing configs keeps it (doubling
@@ -915,7 +944,7 @@ func (h *HealthChecker) TaintHealthCheck(detail ...string) {
 }
 
 // TaintBlockLag is TaintHealthCheck for an endpoint behind its peers, which
-// also ends the sessions open on it.
+// also ends the sessions open on it (see closeLaggingSessions).
 func (h *HealthChecker) TaintBlockLag(detail string) {
 	cfg := healthCheckTaintConfig
 	cfg.Detail, cfg.CloseSessions = detail, true
@@ -958,6 +987,16 @@ func (h *HealthChecker) logRemoved() {
 		"path", h.config.Path,
 		"name", h.config.Name,
 		"nextTaintWait", nextWait.Seconds())
+	if h.onTaintLifted != nil {
+		h.onTaintLifted()
+	}
+}
+
+// lagging reports whether the endpoint is tainted for block lag.
+func (h *HealthChecker) lagging() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.isTainted.Load() && h.taint.cfg.CloseSessions
 }
 
 func (h *HealthChecker) BlockNumber() uint64 {

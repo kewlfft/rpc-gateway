@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 
@@ -38,7 +40,12 @@ type WebSocketProxy struct {
 	pingInterval time.Duration // defaultPingInterval; per instance so tests can shorten it
 
 	mu       sync.Mutex
-	sessions map[chan struct{}]struct{} // open sessions; closing a channel ends its session
+	sessions map[*wsSession]struct{} // open sessions
+}
+
+type wsSession struct {
+	kill chan struct{} // closed to end the session
+	done chan struct{} // closed once it has ended
 }
 
 func NewWebSocketProxy(targetURL string, timeout time.Duration, logger *slog.Logger) *WebSocketProxy {
@@ -47,51 +54,54 @@ func NewWebSocketProxy(targetURL string, timeout time.Duration, logger *slog.Log
 		logger:       logger,
 		timeout:      timeout,
 		pingInterval: defaultPingInterval,
-		sessions:     make(map[chan struct{}]struct{}),
+		sessions:     make(map[*wsSession]struct{}),
 	}
 }
 
-// CloseSessions ends every open session, telling clients to reconnect (close
+// closeSessions ends every open session, telling clients to reconnect (close
 // code 1012, service restart) so they are routed to a healthy provider. A
 // taint only steers new connections; without this, long-lived subscribers
-// would stay on a lagging or wrong-chain provider indefinitely.
-func (p *WebSocketProxy) CloseSessions() int {
+// would stay on a lagging or wrong-chain provider indefinitely. It returns the
+// sessions without waiting for their end.
+func (p *WebSocketProxy) closeSessions() []*wsSession {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	n := len(p.sessions)
-	for kill := range p.sessions {
-		close(kill)
-		delete(p.sessions, kill)
+	closing := slices.Collect(maps.Keys(p.sessions))
+	for _, s := range closing {
+		close(s.kill)
 	}
-	return n
+	clear(p.sessions)
+	return closing
 }
 
-func (p *WebSocketProxy) register() chan struct{} {
-	kill := make(chan struct{})
+func (p *WebSocketProxy) register() *wsSession {
+	s := &wsSession{kill: make(chan struct{}), done: make(chan struct{})}
 	p.mu.Lock()
-	p.sessions[kill] = struct{}{}
+	p.sessions[s] = struct{}{}
 	p.mu.Unlock()
-	return kill
+	return s
 }
 
-func (p *WebSocketProxy) unregister(kill chan struct{}) {
+func (p *WebSocketProxy) unregister(s *wsSession) {
 	p.mu.Lock()
-	delete(p.sessions, kill) // no-op if CloseSessions already removed it
+	delete(p.sessions, s) // no-op if closeSessions already removed it
 	p.mu.Unlock()
+	close(s.done)
 }
 
 // serve upgrades the client and pipes it to the already-dialed upstream
 // connection, which it takes ownership of.
 func (p *WebSocketProxy) serve(w http.ResponseWriter, r *http.Request, targetConn *websocket.Conn) {
 	defer targetConn.Close()
+	// Before the upgrade, from which on the server's Shutdown no longer waits for it
+	session := p.register()
+	defer p.unregister(session)
 	clientConn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		p.logger.Error("websocket upgrade failed", "error", err)
 		return
 	}
 	defer clientConn.Close()
-	kill := p.register()
-	defer p.unregister(kill)
 
 	// Detect dead peers: pings go out every p.pingInterval, and each pong or message
 	// pushes the read deadline out. A peer silent for longer than readTimeout is
@@ -183,8 +193,8 @@ func (p *WebSocketProxy) serve(w http.ResponseWriter, r *http.Request, targetCon
 	var reason error
 	select {
 	case reason = <-errCh:
-	case <-kill:
-		reason = &websocket.CloseError{Code: websocket.CloseServiceRestart, Text: "provider unhealthy, reconnect"}
+	case <-session.kill:
+		reason = &websocket.CloseError{Code: websocket.CloseServiceRestart, Text: "reconnect"}
 	}
 	// Forward upstream's close frame to the client as is. gorilla reports a dropped
 	// connection as 1006, which is never sent: the client sees a drop too

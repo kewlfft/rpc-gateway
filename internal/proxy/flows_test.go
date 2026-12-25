@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
@@ -636,7 +637,12 @@ func TestUnhealthyProviderClosesOpenWebSocketSessions(t *testing.T) {
 		taint  func(hcm *HealthCheckManager, hc *HealthChecker)
 		closes bool
 	}{
-		{"block lag", func(_ *HealthCheckManager, hc *HealthChecker) { hc.TaintBlockLag("block lag") }, true},
+		{"block lag", func(hcm *HealthCheckManager, hc *HealthChecker) {
+			now := time.Now()
+			hc.setBlockNumber(100, now)
+			hcm.GetHealthChecker("q", "websocket").setBlockNumber(200, now)
+			hcm.checkBlockLag(now)
+		}, true},
 		{"health check failure", func(_ *HealthCheckManager, hc *HealthChecker) { hc.TaintHealthCheck("timeout") }, false},
 		{"wrong chain", func(hcm *HealthCheckManager, hc *HealthChecker) {
 			hcm.lagMu.Lock()
@@ -661,7 +667,7 @@ func TestUnhealthyProviderClosesOpenWebSocketSessions(t *testing.T) {
 			config.Logger = quietLogger
 			config.Targets = []NodeProviderConfig{
 				{Name: "p", Connection: ConnectionConfig{HTTP: HTTPConnection{URL: "http://p"}, WebSocket: WebSocketConnection{URL: wsURL}}},
-				{Name: "q", Connection: ConnectionConfig{HTTP: HTTPConnection{URL: "http://q"}}},
+				{Name: "q", Connection: ConnectionConfig{HTTP: HTTPConnection{URL: "http://q"}, WebSocket: WebSocketConnection{URL: wsURL}}},
 			}
 			p, err := NewProxy(config)
 			require.NoError(t, err)
@@ -1078,11 +1084,15 @@ func TestErrorResponseKeepsExactID(t *testing.T) {
 		`{"jsonrpc":"2.0","id":1766600000123456789}`: `1766600000123456789`,
 		`{"jsonrpc":"2.0","id":"abc"}`:               `"abc"`,
 		`{"jsonrpc":"2.0"}`:                          `null`,
+		`{"jsonrpc":"2.0","id":5,"x":1,"x":2}`:       `5`,
+		`{"jsonrpc":"2.0","id":{"a":1,"a":2}}`:       `null`,
 		`[{"jsonrpc":"2.0","id":1}]`:                 `null`,
 	} {
 		rr := postBody(p, "/", []byte(sent), func(r *http.Request) { r.Header.Set("Content-Type", "application/json") })
 		assert.Contains(t, rr.Body.String(), `"id":`+want, sent)
 	}
+	rr := postBody(p, "/", []byte(`{"jsonrpc":"2.0","id":5}`), nil)
+	assert.Contains(t, rr.Body.String(), `"id":5`, "without a Content-Type")
 }
 
 // A TLS handshake that never completes is given up: the transport's dial isn't
@@ -1228,4 +1238,113 @@ func TestSizedRateLimitFillingReadAhead(t *testing.T) {
 	p := newTestProxy(t, "", httpTarget("a", limited.URL), httpTarget("b", ok.URL))
 	assert.Contains(t, postRPC(p, "/", nil).Body.String(), "0x1234")
 	assert.True(t, p.targets[0].httpChecker.IsTainted())
+}
+
+// A client that closed only its sending side is told of the failure, not given
+// an empty 200.
+func TestHalfClosedClientGetsErrorOnFailover(t *testing.T) {
+	slowFail := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		time.Sleep(200 * time.Millisecond)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	t.Cleanup(slowFail.Close)
+	gw := httptest.NewServer(newTestProxy(t, "", httpTarget("a", slowFail.URL), httpTarget("b", slowFail.URL)))
+	t.Cleanup(gw.Close)
+	conn, err := net.Dial("tcp", gw.Listener.Addr().String())
+	require.NoError(t, err)
+	defer conn.Close()
+	_, err = io.WriteString(conn, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\n{}")
+	require.NoError(t, err)
+	require.NoError(t, conn.(*net.TCPConn).CloseWrite())
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	assert.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
+}
+
+// Paths never share a connection pool, whatever their names.
+func TestPathsHaveTheirOwnClient(t *testing.T) {
+	a := CreateOptimizedHTTPClient(t.Name(), time.Second)
+	b := CreateOptimizedHTTPClient("proxy-"+t.Name(), time.Minute)
+	assert.NotSame(t, a, b)
+	p := newTestProxy(t, "", httpTarget("p", "http://p.test"))
+	assert.Same(t, p.transport, p.targets[0].httpChecker.httpClient.Transport, "checks share the live requests' pool")
+}
+
+// A failed check is blamed on the request that failed.
+func TestTaintDetailNamesTheFailedRequest(t *testing.T) {
+	for chainType, method := range map[string]string{"evm": "eth_chainId", "solana": "getGenesisHash"} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			switch {
+			case strings.Contains(string(body), method):
+				_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"not available"}}`)
+			case chainType == "solana":
+				_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":5}`)
+			default:
+				_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":"0x5"}`)
+			}
+		}))
+		t.Cleanup(srv.Close)
+		p := newTestProxy(t, chainType, httpTarget("p", srv.URL))
+		_, _, err := p.targets[0].httpChecker.Check()
+		assert.ErrorContains(t, err, method+": RPC error")
+	}
+}
+
+// A Solana slot is dated when it arrives, not after the unsubscribe answer.
+func TestSolanaSlotIsDatedOnArrival(t *testing.T) {
+	upgrader := websocket.Upgrader{}
+	var sent atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _, _ = conn.ReadMessage()
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"jsonrpc":"2.0","id":1,"result":1}`))
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"jsonrpc":"2.0","method":"slotNotification","params":{"result":{"slot":1000}}}`))
+		sent.Store(time.Now().UnixNano())
+		_, _, _ = conn.ReadMessage()
+		time.Sleep(300 * time.Millisecond)
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"jsonrpc":"2.0","id":2,"result":true}`))
+	}))
+	t.Cleanup(srv.Close)
+	p := newTestProxy(t, "solana", NodeProviderConfig{Name: "p", Connection: ConnectionConfig{
+		WebSocket: WebSocketConnection{URL: "ws" + strings.TrimPrefix(srv.URL, "http")},
+	}})
+	hc := p.hcm.GetHealthChecker("p", "websocket")
+	hc.CheckAndSetHealth()
+	require.Equal(t, uint64(1000), hc.BlockNumber())
+	assert.WithinDuration(t, time.Unix(0, sent.Load()), hc.sample.Load().at, 200*time.Millisecond)
+}
+
+// The same goes for a WebSocket check whose answer makes no sense.
+func TestWebSocketCheckNamesTheFailedRequest(t *testing.T) {
+	upgrader := websocket.Upgrader{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		for {
+			_, msg, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			result := "0x5"
+			if strings.Contains(string(msg), "eth_chainId") {
+				result = "mainnet"
+			}
+			_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"jsonrpc":"2.0","id":1,"result":"`+result+`"}`))
+		}
+	}))
+	t.Cleanup(srv.Close)
+	p := newTestProxy(t, "", NodeProviderConfig{Name: "p", Connection: ConnectionConfig{
+		WebSocket: WebSocketConnection{URL: "ws" + strings.TrimPrefix(srv.URL, "http")},
+	}})
+	_, _, err := p.hcm.GetHealthChecker("p", "websocket").Check()
+	assert.ErrorContains(t, err, "eth_chainId: invalid result")
 }

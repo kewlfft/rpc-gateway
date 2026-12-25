@@ -1,10 +1,10 @@
 # RPC Gateway
 
-A high-performance RPC gateway that provides load balancing and health checking for multiple RPC providers.
+A high-performance RPC gateway that provides failover and health checking for multiple RPC providers.
 
 ## Features
 
-- Load balancing across multiple RPC providers
+- Requests go to the first healthy provider, in config order (or shuffled once at startup with `randomizeProviders`)
 - Health checking with automatic failover
 - Support for multiple chains
 - Configurable timeouts and intervals
@@ -60,9 +60,9 @@ A provider is marked as unhealthy if:
 - Any health check fails, or gets no answer within the configured timeout
 - Its block number is more than `blockDiffThreshold` behind the highest block of the same check cycle (allowing for blocks produced while the other providers were still answering). With three providers or more, the highest block counts only if another provider is within `blockDiffThreshold` of it: a provider further ahead of all the others (possibly reporting a bogus block) is set aside, neither trusted nor tainted, and the others are judged against the highest block among themselves
 
-A provider marked unhealthy by health checks comes back only after a scheduled check passes once its backoff (30 s, doubling up to 20 min) has elapsed. Failed live requests taint for a short time (10–60 s); a request that times out or gets a 5xx may be at fault itself (a heavy trace), so failover stops after two such failures, only the first provider it fails on is counted, and that provider is tainted once three requests in a row have failed on it that way; connection errors taint at once, a request the provider refuses (400, 401, 403...) fails over without tainting, as it may be outside that provider's plan, and rate-limited (HTTP 429) providers, whether limited on a live request or a health check, recover through a probe.
+A provider marked unhealthy by health checks comes back only after a scheduled check passes once its backoff (30 s, doubling up to 20 min) has elapsed; with no other endpoint of the path in service, the backoff is waived and starts over, and every scheduled check runs. Failed live requests taint for a short time (10–60 s); a request that times out or gets a 5xx may be at fault itself (a heavy trace), so failover stops after two such failures, only the first provider it fails on is counted, and that provider is tainted once three requests in a row have failed on it that way; connection errors, including no connection within the timeout, taint at once and don't stop the failover, a request the provider refuses (400, 401, 403...) fails over without tainting, as it may be outside that provider's plan, and rate-limited (HTTP 429) providers, whether limited on a live request or a health check, recover through a probe.
 
-Checks of a path run on a fixed schedule (the second one 10 s after the first, so block rates are known early), keeping all its providers in the same cycle however long each takes to answer. When a provider's WebSocket endpoint is found lagging or on the wrong chain, its open WebSocket sessions are closed with code 1012 (service restart) so clients reconnect to a healthy provider. Other taints (a failed check, a failed live request, a 429) only steer new connections away: they say nothing about the open sessions, which end by their own ping timeout if the provider is dead. If every provider of a path is tainted at once, which more likely means a problem on the gateway's side, the tainted ones are still tried as a last resort.
+Checks of a path run on a fixed schedule (the second one 10 s after the first, so block rates are known early), keeping all its providers in the same cycle however long each takes to answer. When a provider's WebSocket endpoint is found lagging or on the wrong chain, its open WebSocket sessions are closed with code 1012 (service restart) so clients reconnect to a healthy provider; a lagging one's stay open if no other WebSocket endpoint is in service. Other taints (a failed check, a failed live request, a 429) only steer new connections away: they say nothing about the open sessions, which end by their own ping timeout if the provider is dead. If every provider of a path is tainted at once, which more likely means a problem on the gateway's side, the tainted ones are still tried as a last resort.
 
 All endpoints of a path must report the same network fingerprint. An endpoint off the network reported by a majority of providers (a misconfigured URL, or a testnet such as Solana devnet or Tron Nile) is excluded, with a warning; each provider votes once, however many endpoints it has. If they disagree with no majority, the gateway logs an error listing each endpoint's network and answers 503 for that path until the wrong URL is removed from the config.
 
