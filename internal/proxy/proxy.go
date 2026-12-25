@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -144,17 +145,11 @@ func (p *Proxy) isClientError(status int) bool {
 
 // isRefusal reports whether an upstream error status says nothing about the
 // provider's health: fail over without tainting, but it isn't the client's error.
-// A 401 or 403 may be about a method outside the provider's plan (a dead key or
-// a blocked IP fails the health checks too, which taint for it), and a redirect
-// or a 404 to a non-POST about a browser, an uptime probe or a Tron GET.
-func isRefusal(method string, status int) bool {
-	switch status {
-	case http.StatusUnauthorized, http.StatusForbidden:
-		return true
-	case http.StatusTooManyRequests:
-		return false
-	}
-	return method != http.MethodPost && status < 500
+// A 401 or 403 may be about a method outside the provider's plan, and a 404 about
+// the request's Content-Type (Nethermind). A dead key or URL fails the health
+// checks too, which taint for it.
+func isRefusal(status int) bool {
+	return status < 500 && status != http.StatusTooManyRequests && status != http.StatusRequestTimeout
 }
 
 // retryAfter reads how long a rate-limited provider asks us to wait: Retry-After
@@ -229,8 +224,9 @@ func (p *Proxy) getConnectionType(r *http.Request) string {
 	return "http"
 }
 
-// maxSuspectFailures is how many providers a request may time out or get a
-// 5xx on before failover stops: by then the request itself is the likely cause.
+// maxSuspectFailures is how many providers a request may time out or get a 5xx
+// on before failover stops: by then the request itself is the likely cause.
+// A 408 counts as a 5xx here and below.
 const maxSuspectFailures = 2
 
 // suspectTaintThreshold is how many requests in a row must time out or get a
@@ -242,6 +238,7 @@ type requestState struct {
 	suspect   int    // timeouts and 5xx so far: may be caused by the request itself
 	seen      uint32 // the provider's suspectFailures when the current attempt started
 	clientErr int    // status of a provider's client-error answer, if any: the request's own mistake
+	refused   int    // providers that refused it; see isRefusal
 }
 
 // handleProviderFailure taints the failed provider and logs the failure.
@@ -315,8 +312,8 @@ func restartWriteTimeout(w http.ResponseWriter) {
 var copyBufPool = sync.Pool{New: func() any { return new(make([]byte, 32<<10)) }}
 
 // maxReadAheadBody caps what is read ahead of a response body to look for a
-// rate-limit error (see readAhead); such errors are a few hundred bytes.
-const maxReadAheadBody = 1024
+// rate-limit error (see readAhead): a few hundred bytes, for each call of a batch.
+const maxReadAheadBody = 4096
 
 // stallTimeoutReader arms the timer for the duration of each Read only, so time
 // spent writing to a slow client is never counted against the provider.
@@ -415,9 +412,7 @@ func (p *Proxy) forwardRequest(w http.ResponseWriter, r *http.Request, rs *reque
 		// Copy so provider-specific headers never leak into the shared header,
 		// which is reused when failing over to the next provider
 		maps.Copy(req.Header, header)
-		for key, value := range customHeaders {
-			req.Header.Set(key, value)
-		}
+		setHeaders(req, customHeaders)
 		// Basic auth from a "user:pass@" provider URL, as http.Client would add it
 		if u := req.URL.User; u != nil && req.Header.Get("Authorization") == "" {
 			password, _ := u.Password()
@@ -472,7 +467,8 @@ func (p *Proxy) forwardRequest(w http.ResponseWriter, r *http.Request, rs *reque
 
 	// Check for non-2xx status codes
 	if p.HasNodeProviderFailed(resp.StatusCode) && !p.isClientError(resp.StatusCode) {
-		if isRefusal(r.Method, resp.StatusCode) {
+		if isRefusal(resp.StatusCode) {
+			rs.refused++
 			p.logger.Debug("provider refused request, trying next",
 				"provider", name,
 				"status", resp.StatusCode,
@@ -488,7 +484,7 @@ func (p *Proxy) forwardRequest(w http.ResponseWriter, r *http.Request, rs *reque
 		if hc := target.httpChecker; hc != nil && resp.StatusCode == http.StatusTooManyRequests {
 			hc.TaintRateLimited(retryAfter(resp.Header)) // handleProviderFailure's taint is then a no-op
 		}
-		suspect := resp.StatusCode >= 500 // 429 and others are about the provider
+		suspect := resp.StatusCode != http.StatusTooManyRequests // a 5xx or 408; a 429 is about the provider
 		p.handleProviderFailure(target, r, rs, suspect, start, resp.StatusCode, nil)
 		return forwardRetry
 	}
@@ -606,7 +602,8 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var rs requestState
-	for i, target := range healthyProviders {
+	for i := 0; i < len(healthyProviders); i++ {
+		target := healthyProviders[i]
 		name := target.Name()
 
 		// Client gone: don't fail over (or taint) on its behalf
@@ -652,6 +649,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		last := i == len(healthyProviders)-1
 		if p.forwardRequest(w, r, &rs, header, bodyBytes, start, target, url, last) == forwardDone {
 			return
+		}
+		if rs.refused == len(healthyProviders) {
+			// None in service takes this request: a tainted one may
+			healthyProviders = p.appendLastResortProviders(healthyProviders, connType)
 		}
 		if rs.suspect >= maxSuspectFailures {
 			p.logger.Warn("request timed out or failed on several providers, not failing over further",
@@ -741,11 +742,11 @@ func (p *Proxy) getHealthyProviders(connType string) *[]*NodeProvider {
 	return healthy
 }
 
-// appendLastResortProviders appends the providers that have a health checker
-// for connType and are on the path's chain, tainted or not.
+// appendLastResortProviders appends the providers not in dst that have a health
+// checker for connType and are on the path's chain, tainted or not.
 func (p *Proxy) appendLastResortProviders(dst []*NodeProvider, connType string) []*NodeProvider {
 	for _, target := range p.targets {
-		if hc := target.HealthChecker(connType); hc != nil && !hc.wrongChain.Load() {
+		if hc := target.HealthChecker(connType); hc != nil && !hc.wrongChain.Load() && !slices.Contains(dst, target) {
 			dst = append(dst, target)
 		}
 	}

@@ -798,6 +798,7 @@ func TestSuccessResetsSuspectFailures(t *testing.T) {
 // error from the last provider.
 func TestRateLimitErrorInOKResponseFailsOver(t *testing.T) {
 	const ok = `{"jsonrpc":"2.0","id":9,"result":"0x1"}`
+	const limitedItem = `{"jsonrpc":"2.0","id":9,"error":{"code":429,"message":"Your app has exceeded its compute units per second capacity. If you have retries enabled, you can safely ignore this message. If not, check out https://docs.alchemy.com/reference/throughput"}}`
 	for _, tc := range []struct {
 		name, body string
 		limited    bool
@@ -809,7 +810,9 @@ func TestRateLimitErrorInOKResponseFailsOver(t *testing.T) {
 		{"revert", `{"jsonrpc":"2.0","id":9,"error":{"code":3,"message":"execution reverted: rate limit exceeded","data":"0x"}}`, false},
 		{"logs range", `{"jsonrpc":"2.0","id":9,"error":{"code":-32005,"message":"query returned more than 10000 results"}}`, false},
 		{"gas", `{"jsonrpc":"2.0","id":9,"error":{"code":-32000,"message":"gas required exceeds allowance (30000000)"}}`, false},
-		{"batch", `[{"jsonrpc":"2.0","id":9,"error":{"code":-32005,"message":"request rate limited"}}]`, false},
+		{"batch", `[` + strings.Repeat(limitedItem+`,`, 9) + limitedItem + `]`, true},
+		{"batch partly served", `[` + limitedItem + `,{"jsonrpc":"2.0","id":10,"result":"0x1"}]`, false},
+		{"empty batch", `["error"]`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1060,6 +1063,8 @@ func TestRefusedRequestFailsOverWithoutTaint(t *testing.T) {
 		"one accepts": {[]NodeProviderConfig{a, b, ok}, 200, `"0x1"`},
 		"all refuse":  {[]NodeProviderConfig{a, b}, 503, "All providers failed"},
 		"other down":  {[]NodeProviderConfig{a, down}, 503, "All providers failed"},
+		// What Nethermind answers without a JSON Content-Type
+		"not found": {[]NodeProviderConfig{httpTarget("c", upstream(404, "")), ok}, 200, `"0x1"`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			p := newTestProxy(t, "", tc.targets...)
@@ -1068,7 +1073,7 @@ func TestRefusedRequestFailsOverWithoutTaint(t *testing.T) {
 			rr := postRPC(p, "/", nil)
 			assert.Equal(t, tc.status, rr.Code)
 			assert.Contains(t, rr.Body.String(), tc.body)
-			assert.NotRegexp(t, "status=40[13]", log.String(), "a refusal per request would flood the log")
+			assert.NotRegexp(t, "status=40[134]", log.String(), "a refusal per request would flood the log")
 			for _, target := range p.targets {
 				assert.True(t, target.IsHealthy("http"), target.Name())
 			}
@@ -1161,9 +1166,9 @@ func TestLongResponseOutlastsWriteTimeout(t *testing.T) {
 	})
 }
 
-// RPC is POST: what a provider answers to a GET (a browser, an uptime probe)
-// taints it only if it is a rate limit or a server error.
-func TestNonPostAnswersDoNotTaint(t *testing.T) {
+// What a provider answers to one request, whatever its method, taints it only if
+// it is a rate limit: a dead URL fails the health checks too.
+func TestStatusDoesNotTaint(t *testing.T) {
 	for status, taints := range map[int]bool{301: false, 404: false, 429: true} {
 		for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodPost} {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(status) }))
@@ -1172,7 +1177,7 @@ func TestNonPostAnswersDoNotTaint(t *testing.T) {
 			rr := httptest.NewRecorder()
 			p.ServeHTTP(rr, httptest.NewRequest(method, "/", nil))
 			assert.Equal(t, http.StatusServiceUnavailable, rr.Code)
-			assert.Equal(t, taints || method == http.MethodPost, p.targets[0].httpChecker.IsTainted(), "%s %d", method, status)
+			assert.Equal(t, taints, p.targets[0].httpChecker.IsTainted(), "%s %d", method, status)
 		}
 	}
 }
@@ -1347,4 +1352,64 @@ func TestWebSocketCheckNamesTheFailedRequest(t *testing.T) {
 	}})
 	_, _, err := p.hcm.GetHealthChecker("p", "websocket").Check()
 	assert.ErrorContains(t, err, "eth_chainId: invalid result")
+}
+
+// A 408 says the request took too long, like a 504: it counts as a timeout.
+func TestRequestTimeoutStatusIsSuspect(t *testing.T) {
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusRequestTimeout)
+	}))
+	defer slow.Close()
+	p := newTestProxy(t, "", httpTarget("a", slow.URL), httpTarget("b", slow.URL), httpTarget("c", slow.URL))
+	for i := range suspectTaintThreshold {
+		assert.False(t, p.targets[0].httpChecker.IsTainted(), "after %d requests", i)
+		assert.Equal(t, http.StatusServiceUnavailable, postRPC(p, "/", nil).Code)
+	}
+	assert.True(t, p.targets[0].httpChecker.IsTainted(), "repeated")
+	assert.False(t, p.targets[1].httpChecker.IsTainted())
+	assert.False(t, p.targets[2].httpChecker.IsTainted())
+}
+
+// A Host among a provider's headers applies to live requests and health checks.
+func TestConfiguredHostHeader(t *testing.T) {
+	var hosts sync.Map
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hosts.Store(r.Host, true)
+		mockEVMHealthRPC(w, r)
+	}))
+	defer srv.Close()
+	target := httpTarget("a", srv.URL)
+	target.Connection.HTTP.Headers = map[string]string{"host": "rpc.internal"}
+	p := newTestProxy(t, "", target)
+	require.Equal(t, http.StatusOK, postRPC(p, "/", nil).Code)
+	_, _, err := p.targets[0].httpChecker.Check()
+	require.NoError(t, err)
+	hosts.Range(func(host, _ any) bool { return assert.Equal(t, "rpc.internal", host) })
+}
+
+// A provider in service that refuses a request doesn't keep it from the tainted
+// ones, tried once each; one on another chain is left out.
+func TestRefusedRequestTriesTaintedProviders(t *testing.T) {
+	var refusals, answers atomic.Int32
+	refusing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		refusals.Add(1)
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer refusing.Close()
+	working := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		answers.Add(1)
+		mockEVMHealthRPC(w, r)
+	}))
+	defer working.Close()
+	p := newTestProxy(t, "", httpTarget("a", refusing.URL), httpTarget("wrong", working.URL), httpTarget("b", refusing.URL), httpTarget("c", working.URL))
+	p.targets[1].httpChecker.wrongChain.Store(true)
+	p.targets[2].httpChecker.TaintHTTP()
+	p.targets[3].httpChecker.TaintHTTP()
+	assert.Equal(t, http.StatusOK, postRPC(p, "/", nil).Code)
+	assert.EqualValues(t, 2, refusals.Load())
+	assert.EqualValues(t, 1, answers.Load())
+
+	p.targets[3].httpChecker.wrongChain.Store(true)
+	assert.Equal(t, http.StatusServiceUnavailable, postRPC(p, "/", nil).Code)
+	assert.EqualValues(t, 4, refusals.Load(), "each tried once")
 }

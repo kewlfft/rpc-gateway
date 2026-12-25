@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -58,21 +59,38 @@ func (e *JSONRPCError) err() error {
 }
 
 // rateLimitedBody reports whether a whole response body, gzipped if encoding
-// says so, is a single JSON-RPC rate-limit error (see rateLimited).
+// says so, is a JSON-RPC rate-limit error (see rateLimited), or a batch of nothing else.
 func rateLimitedBody(b []byte, encoding string) bool {
 	if strings.EqualFold(encoding, "gzip") {
+		if len(b) > 1<<10 {
+			return false // errors compress to less: spare unzipping a real answer
+		}
 		zr, err := gzip.NewReader(bytes.NewReader(b))
 		if err != nil {
 			return false
 		}
-		if b, err = io.ReadAll(io.LimitReader(zr, 4<<10)); err != nil {
+		if b, err = io.ReadAll(io.LimitReader(zr, 64<<10)); err != nil {
 			return false
 		}
 	}
-	var out struct {
+	if !bytes.Contains(b, []byte(`"error"`)) {
+		return false
+	}
+	if !bytes.HasPrefix(bytes.TrimSpace(b), []byte("[")) {
+		b = slices.Concat([]byte("["), b, []byte("]"))
+	}
+	var out []struct {
 		Error *JSONRPCError `json:"error"`
 	}
-	return bytes.Contains(b, []byte(`"error"`)) && jsonv2.Unmarshal(b, &out) == nil && out.Error.rateLimited()
+	if jsonv2.Unmarshal(b, &out) != nil {
+		return false
+	}
+	for _, r := range out {
+		if !r.Error.rateLimited() {
+			return false
+		}
+	}
+	return len(out) > 0
 }
 
 // newPost builds a health-check POST with the provider's headers. It is marked
@@ -86,10 +104,19 @@ func newPost(ctx context.Context, url, body string, headers map[string]string) (
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", userAgent)
 	req.Header["Idempotency-Key"] = nil
+	setHeaders(req, headers)
+	return req, nil
+}
+
+// setHeaders sets a provider's configured headers on req.
+func setHeaders(req *http.Request, headers map[string]string) {
 	for key, value := range headers {
+		if strings.EqualFold(key, "Host") {
+			req.Host = value // net/http ignores it among the headers
+			continue
+		}
 		req.Header.Set(key, value)
 	}
-	return req, nil
 }
 
 // statusError describes a non-200 health check response.
