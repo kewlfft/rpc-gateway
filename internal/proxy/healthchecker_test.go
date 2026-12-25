@@ -728,3 +728,18 @@ func TestBlockRateCoversLatestSample(t *testing.T) {
 	assert.True(t, s.rateOK)
 	assert.InDelta(t, 1/9.9, s.rate, 1e-9)
 }
+
+// Check reports what an endpoint answers, or why it fails, and never taints.
+func TestCheckOnce(t *testing.T) {
+	up := newEVMUpstream(t, 1000, 137)
+	hc := newCountingChecker(t, up.URL)
+	block, network, err := hc.Check()
+	require.NoError(t, err)
+	assert.EqualValues(t, 1000, block)
+	assert.Equal(t, "137", network)
+
+	up.Close()
+	_, _, err = hc.Check()
+	assert.ErrorContains(t, err, "failed to send request")
+	assert.False(t, hc.IsTainted())
+}

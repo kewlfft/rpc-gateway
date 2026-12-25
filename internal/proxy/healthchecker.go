@@ -565,6 +565,18 @@ func (h *HealthChecker) checkEthCall(c context.Context) error {
 	return nil
 }
 
+// Check runs the health checks once, without tainting, and returns the latest
+// block and the network fingerprint ("" if the endpoint can't report it).
+func (h *HealthChecker) Check() (block uint64, network string, err error) {
+	ctx, cancel := context.WithTimeout(context.Background(), h.config.Timeout)
+	defer cancel()
+	sample, err := h.checkBlockNumber(ctx, true)
+	if err == nil {
+		err = h.checkEthCall(ctx)
+	}
+	return sample.block, h.Network(), err
+}
+
 // CheckAndSetHealth makes the following calls
 //   - `eth_blockNumber` - latest block, judged by the manager's gates; on EVM
 //     its network fingerprint too (chain ID; genesis hash on Solana and
