@@ -40,9 +40,10 @@ proxies:
 - `port`: The port on which the RPC gateway will listen
 - `proxies`: List of proxy configurations for different chains
   - `path`: The URL path for this proxy (e.g., "eth" for Ethereum)
+  - `chainType`: `evm` (default), `solana` or `tron`
   - `timeout`: Health check timeout, and how long a provider may take to start responding (send response headers). Response bodies may stream for as long as needed, but a provider that sends nothing for longer than `timeout` mid-response is cut off
   - `healthChecks`: Health check configuration
-    - `interval`: How often to perform health checks (required)
+    - `interval`: How often to perform health checks (required). Under 10 s, on a chain with irregular block times, set `blockDiffThreshold` to 2 or more: a provider that merely answered first could be taken for lagging
     - `blockDiffThreshold`: Maximum allowed block difference between providers (default 0: one block behind taints)
   - `targets`: List of RPC providers
     - `name`: Provider identifier

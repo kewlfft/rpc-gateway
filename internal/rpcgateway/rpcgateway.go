@@ -85,8 +85,8 @@ func (r *RPCGateway) Stop() {
 
 // validate rejects configs that would misbehave silently: a missing interval
 // makes health checks run back to back, a zero timeout fails every request,
-// duplicate paths or provider names shadow each other, and a malformed path,
-// chain type or URL fails every request.
+// duplicate paths or provider names shadow each other, a malformed path or URL
+// fails requests, and an unknown chain type skips health checks.
 func (c Config) validate() error {
 	if c.Port == "" {
 		return errors.New("invalid config: port is required")

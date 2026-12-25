@@ -3,6 +3,7 @@ package proxy
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1030,8 +1032,8 @@ func TestTron404IsAClientError(t *testing.T) {
 }
 
 // A provider refusing a request (a method outside its plan) is passed over
-// without a taint, however many refuse it; if all do, the client gets the last
-// refusal.
+// without a taint, however many refuse it. The credentials are the gateway's, so
+// the refusal isn't passed on as the client's own.
 func TestRefusedRequestFailsOverWithoutTaint(t *testing.T) {
 	upstream := func(status int, body string) string {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -1043,19 +1045,24 @@ func TestRefusedRequestFailsOverWithoutTaint(t *testing.T) {
 	}
 	a, b := httpTarget("a", upstream(401, "no")), httpTarget("b", upstream(403, "not in plan"))
 	ok := httpTarget("ok", upstream(200, `{"jsonrpc":"2.0","id":9,"result":"0x1"}`))
+	down := httpTarget("down", upstream(500, "down"))
 	for name, tc := range map[string]struct {
 		targets []NodeProviderConfig
 		status  int
 		body    string
 	}{
 		"one accepts": {[]NodeProviderConfig{a, b, ok}, 200, `"0x1"`},
-		"all refuse":  {[]NodeProviderConfig{a, b}, 403, "not in plan"},
+		"all refuse":  {[]NodeProviderConfig{a, b}, 503, "All providers failed"},
+		"other down":  {[]NodeProviderConfig{a, down}, 503, "All providers failed"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			p := newTestProxy(t, "", tc.targets...)
+			var log bytes.Buffer
+			p.logger = slog.New(slog.NewTextHandler(&log, nil))
 			rr := postRPC(p, "/", nil)
 			assert.Equal(t, tc.status, rr.Code)
 			assert.Contains(t, rr.Body.String(), tc.body)
+			assert.NotRegexp(t, "status=40[13]", log.String(), "a refusal per request would flood the log")
 			for _, target := range p.targets {
 				assert.True(t, target.IsHealthy("http"), target.Name())
 			}
@@ -1081,24 +1088,51 @@ func TestErrorResponseKeepsExactID(t *testing.T) {
 // A TLS handshake that never completes is given up: the transport's dial isn't
 // tied to the request, so without a limit its connection would stay open.
 func TestHungTLSHandshakeIsClosed(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	defer ln.Close()
-	closed := make(chan struct{})
-	go func() {
-		if conn, err := ln.Accept(); err == nil {
-			_, _ = io.Copy(io.Discard, conn)
-			conn.Close()
-			close(closed)
-		}
-	}()
-	p := newTimeoutProxy(t, 100*time.Millisecond, "https://"+ln.Addr().String())
+	bubble(t, func(t *testing.T) {
+		start := time.Now()
+		var closed atomic.Int64
+		fakeDials.Store("hung.test:443", func(context.Context, string, string) (net.Conn, error) {
+			conn, peer := net.Pipe()
+			go func() {
+				_, _ = io.Copy(io.Discard, peer)
+				closed.Store(int64(time.Since(start)))
+			}()
+			return conn, nil
+		})
+		defer fakeDials.Delete("hung.test:443")
+		p := newTimeoutProxy(t, 100*time.Millisecond, "https://hung.test")
+		assert.Equal(t, http.StatusServiceUnavailable, postRPC(p, "/", nil).Code)
+		time.Sleep(time.Minute)
+		assert.Equal(t, 10*time.Second, time.Duration(closed.Load()))
+	})
+}
+
+// A TLS handshake slower than the path's timeout fails its request, but still
+// completes for the ones after it.
+func TestSlowTLSHandshakeServesLaterRequests(t *testing.T) {
+	up := httptest.NewTLSServer(http.HandlerFunc(mockEVMHealthRPC))
+	defer up.Close()
+	fakeDials.Store("slow.test:443", func(ctx context.Context, network, _ string) (net.Conn, error) {
+		conn, err := new(net.Dialer).DialContext(ctx, network, up.Listener.Addr().String())
+		return &slowFirstRead{Conn: conn}, err
+	})
+	defer fakeDials.Delete("slow.test:443")
+	p := newTimeoutProxy(t, 100*time.Millisecond, "https://slow.test")
+	p.transport.(*http.Transport).TLSClientConfig.InsecureSkipVerify = true //nolint:gosec // the test's own server
 	assert.Equal(t, http.StatusServiceUnavailable, postRPC(p, "/", nil).Code)
-	select {
-	case <-closed:
-	case <-time.After(3 * time.Second):
-		t.Fatal("connection still open")
-	}
+	time.Sleep(400 * time.Millisecond)
+	assert.Equal(t, http.StatusOK, postRPC(p, "/", nil).Code)
+}
+
+// slowFirstRead delays a connection's first read: the TLS server's answer.
+type slowFirstRead struct {
+	net.Conn
+	once sync.Once
+}
+
+func (c *slowFirstRead) Read(b []byte) (int, error) {
+	c.once.Do(func() { time.Sleep(300 * time.Millisecond) })
+	return c.Conn.Read(b)
 }
 
 // A response streams for as long as it keeps coming, past the server's write
@@ -1178,4 +1212,20 @@ func TestStallBeforeBodyIsSuspect(t *testing.T) {
 			assert.False(t, target.httpChecker.IsTainted(), target.Name())
 		}
 	})
+}
+
+// A sized rate-limit error is recognised up to the read-ahead's full size.
+func TestSizedRateLimitFillingReadAhead(t *testing.T) {
+	body := `{"jsonrpc":"2.0","id":9,"error":{"code":429,"message":"rate limit"}}`
+	body += strings.Repeat(" ", maxReadAheadBody-len(body))
+	limited := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+		_, _ = io.WriteString(w, body)
+	}))
+	defer limited.Close()
+	ok := httptest.NewServer(http.HandlerFunc(mockEVMHealthRPC))
+	defer ok.Close()
+	p := newTestProxy(t, "", httpTarget("a", limited.URL), httpTarget("b", ok.URL))
+	assert.Contains(t, postRPC(p, "/", nil).Body.String(), "0x1234")
+	assert.True(t, p.targets[0].httpChecker.IsTainted())
 }

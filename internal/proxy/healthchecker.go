@@ -576,7 +576,9 @@ func (h *HealthChecker) Check() (block uint64, network string, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), h.config.Timeout)
 	defer cancel()
 	sample, err := h.checkBlockNumber(ctx, true)
-	if err == nil {
+	if err == nil { // with its own timeout, as in checkAndSetEthCallHealth
+		ctx, cancel := context.WithTimeout(context.Background(), h.config.Timeout)
+		defer cancel()
 		err = h.checkEthCall(ctx)
 	}
 	return sample.block, h.Network(), err

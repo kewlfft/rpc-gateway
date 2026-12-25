@@ -127,19 +127,32 @@ func withoutHopByHop(h http.Header) http.Header {
 
 // isClientError reports whether an upstream status most likely reflects a bad
 // request rather than a bad provider. Such responses fail over without tainting.
-// A 401 or 403 may be about a method outside the provider's plan; a dead key or
-// a blocked IP fails the health checks too, which taint for it. On Tron the
-// client's path is forwarded, so a 404 is a mistyped path.
+// On Tron the client's path is forwarded, so a 404 is a mistyped path.
 func (p *Proxy) isClientError(status int) bool {
 	switch status {
 	case http.StatusNotFound:
 		return p.chainType == "tron"
-	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden,
-		http.StatusMethodNotAllowed, http.StatusRequestEntityTooLarge, http.StatusRequestURITooLong,
-		http.StatusUnsupportedMediaType, http.StatusUnprocessableEntity, http.StatusRequestHeaderFieldsTooLarge:
+	case http.StatusBadRequest, http.StatusMethodNotAllowed, http.StatusRequestEntityTooLarge,
+		http.StatusRequestURITooLong, http.StatusUnsupportedMediaType,
+		http.StatusUnprocessableEntity, http.StatusRequestHeaderFieldsTooLarge:
 		return true
 	}
 	return false
+}
+
+// isRefusal reports whether an upstream error status says nothing about the
+// provider's health: fail over without tainting, but it isn't the client's error.
+// A 401 or 403 may be about a method outside the provider's plan (a dead key or
+// a blocked IP fails the health checks too, which taint for it), and a redirect
+// or a 404 to a non-POST about a browser, an uptime probe or a Tron GET.
+func isRefusal(method string, status int) bool {
+	switch status {
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return true
+	case http.StatusTooManyRequests:
+		return false
+	}
+	return method != http.MethodPost && status < 500
 }
 
 // retryAfter reads how long a rate-limited provider asks us to wait: Retry-After
@@ -349,8 +362,8 @@ func readAhead(method string, resp *http.Response, buf []byte) (head []byte, lim
 	}
 	read, _ := io.ReadFull(resp.Body, buf[:n]) // short if the body ends first
 	head = buf[:read]
-	// A full buffer is the start of a longer body, not a small error
-	limited = read < maxReadAheadBody && resp.StatusCode < 300 && rateLimitedBody(head, resp.Header.Get("Content-Encoding"))
+	// Of unknown length, a full buffer is the start of a longer body, not a small error
+	limited = (resp.ContentLength > 0 || read < maxReadAheadBody) && resp.StatusCode < 300 && rateLimitedBody(head, resp.Header.Get("Content-Encoding"))
 	return head, limited
 }
 
@@ -450,19 +463,21 @@ func (p *Proxy) forwardRequest(w http.ResponseWriter, r *http.Request, rs *reque
 
 	// Check for non-2xx status codes
 	if p.HasNodeProviderFailed(resp.StatusCode) && !p.isClientError(resp.StatusCode) {
+		if isRefusal(r.Method, resp.StatusCode) {
+			p.logger.Debug("provider refused request, trying next",
+				"provider", name,
+				"status", resp.StatusCode,
+				"method", r.Method,
+				"path", p.hcm.path)
+			return forwardRetry
+		}
 		p.logger.Error("Provider returned error status",
 			"provider", name,
 			"status", resp.StatusCode,
 			"method", r.Method,
 			"url", urlPath)
-		if resp.StatusCode == http.StatusTooManyRequests {
-			if hc := target.httpChecker; hc != nil {
-				hc.TaintRateLimited(retryAfter(resp.Header)) // handleProviderFailure's taint is then a no-op
-			}
-		} else if r.Method != http.MethodPost && resp.StatusCode < 500 {
-			// A redirect or a 404 to a non-POST (a browser, an uptime probe, a
-			// Tron GET) says nothing about the provider's RPC
-			return forwardRetry
+		if hc := target.httpChecker; hc != nil && resp.StatusCode == http.StatusTooManyRequests {
+			hc.TaintRateLimited(retryAfter(resp.Header)) // handleProviderFailure's taint is then a no-op
 		}
 		suspect := resp.StatusCode >= 500 // 429 and others are about the provider
 		p.handleProviderFailure(target, r, rs, suspect, start, resp.StatusCode, nil)

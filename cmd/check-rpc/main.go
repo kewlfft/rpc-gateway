@@ -7,6 +7,7 @@
 package main
 
 import (
+	"cmp"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -27,17 +28,18 @@ type result struct {
 	err     error
 }
 
-// endpoints lists the config's URLs, in its order.
+// endpoints lists the config's URLs, in its order; a timeout of 0 means the path's.
 func endpoints(cfg rpcgateway.Config, timeout time.Duration) []result {
 	var out []result
 	for _, p := range cfg.Proxies {
+		pathTimeout, _ := time.ParseDuration(p.Timeout) // validated by LoadConfig
 		for _, t := range p.Targets {
 			for _, e := range []struct{ kind, url string }{
 				{"http", t.Connection.HTTP.URL}, {"websocket", t.Connection.WebSocket.URL},
 			} {
 				if e.url != "" {
 					out = append(out, result{HealthCheckerConfig: proxy.HealthCheckerConfig{
-						Logger: slog.New(slog.DiscardHandler), URL: e.url, Name: t.Name, Timeout: timeout, Path: p.Path,
+						Logger: slog.New(slog.DiscardHandler), URL: e.url, Name: t.Name, Timeout: cmp.Or(timeout, pathTimeout), Path: p.Path,
 						ChainType: p.ChainType, ConnectionType: e.kind, Headers: t.Connection.HTTP.Headers,
 					}})
 				}
@@ -48,7 +50,7 @@ func endpoints(cfg rpcgateway.Config, timeout time.Duration) []result {
 }
 
 func main() {
-	timeout := flag.Duration("timeout", 4*time.Second, "per-URL check timeout")
+	timeout := flag.Duration("timeout", 0, "timeout of each check (default: the path's, as in the gateway)")
 	concurrency := flag.Int("c", 20, "max concurrent checks")
 	home, _ := os.UserHomeDir()
 	cfgPath := filepath.Join(home, ".config", "bots", "rpc_config.yml")
@@ -67,7 +69,7 @@ func main() {
 	}
 
 	results := endpoints(cfg, *timeout)
-	fmt.Printf("config: %s\nurls: %d  timeout: %s\n\n", cfgPath, len(results), timeout)
+	fmt.Printf("config: %s\nurls: %d\n\n", cfgPath, len(results))
 	sem := make(chan struct{}, max(*concurrency, 1))
 	var wg sync.WaitGroup
 	for i := range results {

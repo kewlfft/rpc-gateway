@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -15,6 +16,12 @@ const bufferSize = 16384
 
 // defaultPingInterval is how often both sides of a proxied WebSocket are pinged.
 const defaultPingInterval = 15 * time.Second
+
+// closeWait is how long the end of a session may take: delivering the close
+// frame and what came before it, and the answer to it.
+const closeWait = 2 * time.Second
+
+var errUpstreamGone = errors.New("upstream write failed")
 
 var upgrader = websocket.Upgrader{
 	ReadBufferSize:  bufferSize,
@@ -97,16 +104,16 @@ func (p *WebSocketProxy) serve(w http.ResponseWriter, r *http.Request, targetCon
 		})
 	}
 
-	// Buffer of 3 to handle errors from 2 pipes + ping goroutine without blocking
-	errCh := make(chan error, 3)
+	// Buffered so its 4 senders never block: 2 pipes, closeWait timer, pings
+	errCh := make(chan error, 4)
 
 	// pipe streams each message from src to dst without buffering or parsing it.
-	pipe := func(src, dst *websocket.Conn, direction string) {
-		fail := func(what string, err error) {
+	pipe := func(src, dst *websocket.Conn, direction string) error {
+		fail := func(what string, err error) error {
 			p.logger.Debug(direction+" "+what+" error",
 				"error", err,
 				"target_url", p.targetURL)
-			errCh <- err
+			return err
 		}
 		for {
 			mt, reader, err := src.NextReader()
@@ -114,28 +121,38 @@ func (p *WebSocketProxy) serve(w http.ResponseWriter, r *http.Request, targetCon
 				err = src.SetReadDeadline(time.Now().Add(readTimeout))
 			}
 			if err != nil {
-				fail("read", err)
-				return
+				return fail("read", err)
 			}
 			writer, err := dst.NextWriter(mt)
 			if err != nil {
-				fail("write", err)
-				return
+				return fail("write", err)
 			}
 			if _, err := io.Copy(writer, reader); err != nil {
-				writer.Close()
-				fail("copy", err)
-				return
+				// writer is left open: closing it would pass the part off as a whole message
+				return fail("copy", err)
 			}
 			if err := writer.Close(); err != nil {
-				fail("close", err)
-				return
+				return fail("close", err)
 			}
 		}
 	}
 
-	go pipe(clientConn, targetConn, "client->target")
-	go pipe(targetConn, clientConn, "target->client")
+	go func() { errCh <- pipe(targetConn, clientConn, "target->client") }()
+	clientDone := make(chan struct{})
+	go func() {
+		defer close(clientDone)
+		_ = pipe(clientConn, targetConn, "client->target") // logged there
+		// If it is upstream that failed, the other pipe still delivers what it
+		// sent, for closeWait at most. Meanwhile the client's messages are read and
+		// dropped: closing with some unread resets the connection, and the client
+		// loses what it hasn't received yet
+		time.AfterFunc(closeWait, func() { errCh <- errUpstreamGone })
+		var err error
+		for err == nil {
+			_, _, err = clientConn.NextReader() // fails at once if the client is gone
+		}
+		errCh <- fmt.Errorf("client: %v", err) //nolint:errorlint // its close frame isn't one to forward
+	}()
 
 	// Periodic ping to keep both connections alive; stops when serve returns
 	done := make(chan struct{})
@@ -150,13 +167,15 @@ func (p *WebSocketProxy) serve(w http.ResponseWriter, r *http.Request, targetCon
 			case <-ticker.C:
 			}
 			deadline := time.Now().Add(p.timeout)
-			if err := clientConn.WriteControl(websocket.PingMessage, nil, deadline); err != nil {
-				errCh <- err
-				return
-			}
-			if err := targetConn.WriteControl(websocket.PingMessage, nil, deadline); err != nil {
-				errCh <- err
-				return
+			for _, c := range []*websocket.Conn{clientConn, targetConn} {
+				err := c.WriteControl(websocket.PingMessage, nil, deadline)
+				if errors.Is(err, websocket.ErrCloseSent) {
+					return // closing: the pipes end the session
+				}
+				if err != nil {
+					errCh <- err
+					return
+				}
 			}
 		}
 	}()
@@ -167,12 +186,18 @@ func (p *WebSocketProxy) serve(w http.ResponseWriter, r *http.Request, targetCon
 	case <-kill:
 		reason = &websocket.CloseError{Code: websocket.CloseServiceRestart, Text: "provider unhealthy, reconnect"}
 	}
-	// Forward upstream's close frame to the client as is (the client's own was
-	// already answered: this write is refused then). gorilla reports a dropped
+	// Forward upstream's close frame to the client as is. gorilla reports a dropped
 	// connection as 1006, which is never sent: the client sees a drop too
 	if ce, ok := errors.AsType[*websocket.CloseError](reason); ok && ce.Code != websocket.CloseAbnormalClosure {
-		_ = clientConn.WriteControl(websocket.CloseMessage,
-			websocket.FormatCloseMessage(ce.Code, ce.Text), time.Now().Add(2*time.Second))
+		err := clientConn.WriteControl(websocket.CloseMessage,
+			websocket.FormatCloseMessage(ce.Code, ce.Text), time.Now().Add(closeWait))
+		targetConn.Close() // ends a write to it that blocks the client's pipe
+		if err == nil {
+			select {
+			case <-clientDone: // it answered
+			case <-time.After(closeWait):
+			}
+		}
 	}
 	clientConn.Close()
 	targetConn.Close()

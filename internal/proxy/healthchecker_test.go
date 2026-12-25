@@ -765,3 +765,20 @@ func TestTaintWaitIsPerKind(t *testing.T) {
 		assert.Equal(t, 8*time.Minute, hc.taint.waitTime)
 	})
 }
+
+// Each check of Check has the whole timeout, as when the gateway makes them.
+func TestCheckTimeoutIsPerCheck(t *testing.T) {
+	bubble(t, func(t *testing.T) {
+		srv := fakeServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			if !strings.Contains(string(body), "eth_chainId") {
+				time.Sleep(700 * time.Millisecond)
+			}
+			r.Body = io.NopCloser(bytes.NewReader(body))
+			mockEVMHealthRPC(w, r)
+		}))
+		p := newTimeoutProxy(t, time.Second, srv.URL)
+		_, _, err := p.targets[0].httpChecker.Check()
+		assert.NoError(t, err)
+	})
+}

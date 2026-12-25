@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bytes"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -140,4 +141,142 @@ func TestWebSocketDial429GetsRateLimitTaint(t *testing.T) {
 	defer hc.mu.Unlock()
 	assert.True(t, hc.taint.cfg.Probe)
 	assert.Equal(t, 45*time.Second, hc.taint.waitTime)
+}
+
+// Whatever the upstream sent before its close frame, and the frame itself,
+// reach a client that is still sending: closing with its data unread would
+// reset the connection and discard what it hasn't received yet.
+func TestWebSocketCloseKeepsTail(t *testing.T) {
+	const messages = 1500
+	payload := bytes.Repeat([]byte("x"), 1024)
+	upgrader := websocket.Upgrader{}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		go func() {
+			for range messages {
+				_ = conn.WriteMessage(websocket.TextMessage, payload)
+			}
+			_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(4001, "bye"), time.Now().Add(time.Minute))
+		}()
+		for { // until the close is answered
+			if _, _, err := conn.NextReader(); err != nil {
+				return
+			}
+		}
+	}))
+	t.Cleanup(upstream.Close)
+	gw := wsGateway(t, upstream.URL)
+
+	for range 10 {
+		client, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(gw.URL, "http"), nil)
+		require.NoError(t, err)
+		go func() {
+			for client.WriteMessage(websocket.TextMessage, payload) == nil {
+			}
+		}()
+		got := 0
+		for err == nil {
+			if _, _, err = client.ReadMessage(); err == nil {
+				got++
+				if got%100 == 0 {
+					time.Sleep(time.Millisecond) // reads slower than the upstream sends
+				}
+			}
+		}
+		_ = client.Close()
+		assert.Equal(t, messages, got)
+		assert.True(t, websocket.IsCloseError(err, 4001), "%v", err)
+	}
+}
+
+// A client that never answers the close frame doesn't keep the session open.
+func TestWebSocketCloseUnansweredEnds(t *testing.T) {
+	upgrader := websocket.Upgrader{}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if conn, err := upgrader.Upgrade(w, r, nil); err == nil {
+			_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(1000, ""), time.Now().Add(time.Second))
+			_, _, _ = conn.NextReader()
+			_ = conn.Close()
+		}
+	}))
+	t.Cleanup(upstream.Close)
+	client, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(wsGateway(t, upstream.URL).URL, "http"), nil)
+	require.NoError(t, err)
+	defer client.Close()
+	start := time.Now()
+	_, err = io.Copy(io.Discard, client.UnderlyingConn()) // raw: no close reply
+	assert.NoError(t, err)
+	assert.Less(t, time.Since(start), 2*closeWait)
+}
+
+// A message upstream doesn't finish never reaches the client as a whole one.
+func TestWebSocketTruncatedMessageIsNotDelivered(t *testing.T) {
+	upgrader := websocket.Upgrader{}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if conn, err := upgrader.Upgrade(w, r, nil); err == nil {
+			writer, _ := conn.NextWriter(websocket.TextMessage)
+			_, _ = writer.Write(make([]byte, 100<<10)) // over the buffer: sent as a first fragment
+			_ = conn.Close()
+		}
+	}))
+	t.Cleanup(upstream.Close)
+	client, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(wsGateway(t, upstream.URL).URL, "http"), nil)
+	require.NoError(t, err)
+	defer client.Close()
+	_, _, err = client.ReadMessage()
+	assert.Error(t, err)
+}
+
+// A session whose client stopped reading, with a large message blocked towards
+// it, still ends soon after the client closes, or upstream refuses a write.
+func TestWebSocketBlockedClientSessionEnds(t *testing.T) {
+	t.Parallel()
+	for name, limit := range map[string]time.Duration{"client closes": 2 * time.Second, "upstream fails": closeWait + time.Second} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ended := make(chan time.Time, 1)
+			upgrader := websocket.Upgrader{}
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if conn, err := upgrader.Upgrade(w, r, nil); err == nil {
+					_ = conn.WriteMessage(websocket.BinaryMessage, make([]byte, 64<<20)) // blocks until the session ends
+					_ = conn.Close()
+				}
+			}))
+			t.Cleanup(upstream.Close)
+			p := NewWebSocketProxy("ws"+strings.TrimPrefix(upstream.URL, "http"), time.Second, quietLogger)
+			gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				target, err := p.createNewConnection()
+				if err != nil {
+					return
+				}
+				if name == "upstream fails" {
+					_ = target.SetWriteDeadline(time.Now().Add(-time.Second))
+				}
+				p.serve(w, r, target)
+				ended <- time.Now()
+			}))
+			t.Cleanup(gw.Close)
+			client, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(gw.URL, "http"), nil)
+			require.NoError(t, err)
+			defer client.Close()
+			time.Sleep(300 * time.Millisecond) // the message is under way and blocked
+			start := time.Now()
+			if name == "client closes" {
+				err = client.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(1000, ""), time.Now().Add(time.Second))
+			} else {
+				err = client.WriteMessage(websocket.TextMessage, []byte("{}"))
+			}
+			require.NoError(t, err)
+			select {
+			case end := <-ended:
+				assert.Less(t, end.Sub(start), limit)
+			case <-time.After(8 * time.Second):
+				t.Error("session still open")
+			}
+		})
+	}
 }
