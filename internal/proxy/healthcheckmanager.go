@@ -252,7 +252,9 @@ func (h *HealthCheckManager) lag(ref, s blockSample) (lagging, known bool, allow
 // a strict majority of providers are excluded; this is recomputed on every
 // update, so an early vote at startup corrects itself as endpoints answer.
 // With no majority, rather than guess which is wrong, the path is not served
-// until the wrong URL is removed from the config: it returns true then.
+// until the wrong URL is removed from the config: it returns true then. The
+// votes of failing providers still count, or the wrong one would win once the
+// right one is down.
 // Caller holds lagMu.
 func (h *HealthCheckManager) checkNetworks() bool {
 	voters := make(map[string]map[string]bool, 2) // network -> providers reporting it

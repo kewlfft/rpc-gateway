@@ -355,7 +355,7 @@ func streamingUpstream(t *testing.T, headerDelay, gap time.Duration, chunks int)
 			if i > 0 {
 				time.Sleep(gap)
 			}
-			_, _ = w.Write([]byte(strings.Repeat("x", 1000)))
+			_, _ = w.Write([]byte(strings.Repeat("x", 2*maxReadAheadBody)))
 			w.(http.Flusher).Flush()
 		}
 	}))
@@ -382,7 +382,7 @@ func TestLongStreamingResponseIsNotCutByTimeout(t *testing.T) {
 		start := time.Now()
 		rr := postRPC(p, "/", nil)
 		assert.Equal(t, http.StatusOK, rr.Code)
-		assert.Equal(t, 12*1000, rr.Body.Len(), "full body must arrive")
+		assert.Equal(t, 12*2*maxReadAheadBody, rr.Body.Len(), "full body must arrive")
 		assert.Greater(t, time.Since(start), 5*timeout)
 		assert.False(t, p.hcm.GetHealthChecker("p0", "http").IsTainted())
 	})
@@ -397,7 +397,7 @@ func TestSlowFirstByteFailsOver(t *testing.T) {
 		start := time.Now()
 		rr := postRPC(p, "/", nil)
 		assert.Equal(t, http.StatusOK, rr.Code)
-		assert.Equal(t, 1000, rr.Body.Len())
+		assert.Equal(t, 2*maxReadAheadBody, rr.Body.Len())
 		assert.Less(t, time.Since(start), 800*time.Millisecond, "must give up on the slow provider after ~timeout")
 		assert.False(t, p.hcm.GetHealthChecker("p0", "http").IsTainted(), "one timeout may be the request's own")
 		for range suspectTaintThreshold - 1 {
@@ -419,7 +419,7 @@ func TestStallMidResponseIsCutAndTainted(t *testing.T) {
 		// The response is aborted, not ended cleanly: cut short, it must not look complete
 		assert.PanicsWithValue(t, http.ErrAbortHandler, func() { p.ServeHTTP(rr, req) })
 		assert.Less(t, time.Since(start), time.Second, "stall must be cut after ~timeout")
-		assert.Equal(t, 1000, rr.Body.Len(), "only the data sent before the stall")
+		assert.Equal(t, 2*maxReadAheadBody, rr.Body.Len(), "only the data sent before the stall")
 		assert.True(t, p.hcm.GetHealthChecker("p0", "http").IsTainted())
 	})
 }
@@ -1099,4 +1099,83 @@ func TestHungTLSHandshakeIsClosed(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("connection still open")
 	}
+}
+
+// A response streams for as long as it keeps coming, past the server's write
+// timeout too.
+func TestLongResponseOutlastsWriteTimeout(t *testing.T) {
+	bubble(t, func(t *testing.T) {
+		const chunks = 200 // one per second
+		gw := fakeServer(t, newTimeoutProxy(t, 5*time.Second, streamingUpstream(t, 0, time.Second, chunks).URL))
+		gw.Config.WriteTimeout = WriteTimeout
+		resp, err := gw.Client().Post(gw.URL, "application/json", strings.NewReader(`{}`))
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		n, err := io.Copy(io.Discard, resp.Body)
+		require.NoError(t, err)
+		assert.EqualValues(t, chunks*2*maxReadAheadBody, n)
+	})
+}
+
+// RPC is POST: what a provider answers to a GET (a browser, an uptime probe)
+// taints it only if it is a rate limit or a server error.
+func TestNonPostAnswersDoNotTaint(t *testing.T) {
+	for status, taints := range map[int]bool{301: false, 404: false, 429: true} {
+		for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodPost} {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(status) }))
+			t.Cleanup(srv.Close)
+			p := newTestProxy(t, "", httpTarget("a", srv.URL))
+			rr := httptest.NewRecorder()
+			p.ServeHTTP(rr, httptest.NewRequest(method, "/", nil))
+			assert.Equal(t, http.StatusServiceUnavailable, rr.Code)
+			assert.Equal(t, taints || method == http.MethodPost, p.targets[0].httpChecker.IsTainted(), "%s %d", method, status)
+		}
+	}
+}
+
+// A body of unknown length is read ahead too: a rate-limit error in it fails
+// over, and any other body reaches the client whole.
+func TestChunkedResponsesAreReadAhead(t *testing.T) {
+	const limited = `{"jsonrpc":"2.0","id":9,"error":{"code":429,"message":"rate limit"}}`
+	for body, want := range map[string]string{
+		limited: "ok",
+		`{"jsonrpc":"2.0","id":9,"result":"0x1"}`: `{"jsonrpc":"2.0","id":9,"result":"0x1"}`,
+		strings.Repeat("x", maxReadAheadBody):     strings.Repeat("x", maxReadAheadBody),
+		strings.Repeat("y", 5*maxReadAheadBody):   strings.Repeat("y", 5*maxReadAheadBody),
+		"":                                        "",
+	} {
+		upstream := func(body string) string {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.(http.Flusher).Flush() // no Content-Length
+				_, _ = io.WriteString(w, body)
+			}))
+			t.Cleanup(srv.Close)
+			return srv.URL
+		}
+		p := newTestProxy(t, "", httpTarget("a", upstream(body)), httpTarget("b", upstream("ok")))
+		assert.Equal(t, want, postRPC(p, "/", nil).Body.String())
+		assert.Equal(t, body == limited, p.targets[0].httpChecker.IsTainted())
+	}
+}
+
+// Headers without a body in time are as suspect as no headers: an expensive
+// request stops after two providers and taints none.
+func TestStallBeforeBodyIsSuspect(t *testing.T) {
+	bubble(t, func(t *testing.T) {
+		var hits atomic.Int32
+		var urls []string
+		for range 4 {
+			urls = append(urls, fakeServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				hits.Add(1)
+				w.(http.Flusher).Flush()
+				time.Sleep(2 * time.Second)
+			})).URL)
+		}
+		p := newTimeoutProxy(t, 200*time.Millisecond, urls...)
+		assert.Equal(t, http.StatusServiceUnavailable, postRPC(p, "/", nil).Code)
+		assert.EqualValues(t, maxSuspectFailures, hits.Load())
+		for _, target := range p.targets {
+			assert.False(t, target.httpChecker.IsTainted(), target.Name())
+		}
+	})
 }

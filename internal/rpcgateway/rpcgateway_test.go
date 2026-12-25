@@ -117,6 +117,10 @@ proxies:
 	// So is a typo in a nested key
 	_, err = NewRPCGatewayFromConfigFile(write(strings.Replace(valid, "timeout:", "timout:", 1)))
 	assert.ErrorContains(t, err, "field timout not found")
+
+	// check-rpc's loader refuses what the gateway refuses
+	_, err = LoadConfig(write(strings.Replace(valid, "path: eth", "path: /eth", 1)))
+	assert.ErrorContains(t, err, "slash")
 }
 
 func TestConfigValidation(t *testing.T) {

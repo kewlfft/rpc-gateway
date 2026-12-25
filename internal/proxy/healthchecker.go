@@ -111,12 +111,17 @@ var (
 
 // TaintState represents the current state of a health checker
 type TaintState struct {
-	lastRemoval  time.Time // last taint or removal, for backoff resets
+	ended        map[string]endedTaint // the last one of each kind (Reason), for its backoff
 	waitTime     time.Duration
 	removalTimer *time.Timer
 	cfg          TaintConfig // of the current taint
 	until        time.Time   // Recheck taints: earliest scheduled check that may lift it
 	gen          uint64      // bumped on every taint change; stale timers compare it
+}
+
+type endedTaint struct {
+	wait time.Duration
+	at   time.Time
 }
 
 type HealthCheckerConfig struct {
@@ -771,7 +776,8 @@ func (h *HealthChecker) IsTainted() bool {
 //
 // An endpoint that is already tainted is left alone, except that a recheck
 // (health-check) taint takes over a timer taint, and re-arms a recheck taint
-// whose recheck just failed; both double the wait.
+// whose recheck just failed. The wait doubles when a taint repeats, or
+// follows one of its kind that ended recently, whatever came in between.
 func (h *HealthChecker) Taint(cfg TaintConfig) {
 	// Fast path: repeated live-request failures while tainted, no lock
 	if !cfg.Recheck && h.isTainted.Load() {
@@ -780,21 +786,18 @@ func (h *HealthChecker) Taint(cfg TaintConfig) {
 
 	now := time.Now()
 	h.mu.Lock()
-	var wait time.Duration
-	switch {
-	case !h.isTainted.Load():
-		if now.Sub(h.taint.lastRemoval) <= cfg.ResetWaitDuration {
-			wait = h.taint.waitTime * 2
-		} else {
-			wait = cfg.InitialWaitTime
-		}
-	case cfg.Recheck && (!h.taint.cfg.Recheck || !now.Before(h.taint.until)):
-		wait = h.taint.waitTime * 2 // escalate a timer taint, or recheck failed
-	default:
+	tainted := h.isTainted.Load()
+	if tainted && (!cfg.Recheck || (h.taint.cfg.Recheck && now.Before(h.taint.until))) {
 		h.mu.Unlock()
 		return
 	}
-	wait = min(max(wait, cfg.InitialWaitTime), cfg.MaxWaitTime)
+	if tainted {
+		h.endTaintLocked(now) // taken over, or re-armed
+	}
+	wait := cfg.InitialWaitTime
+	if last := h.taint.ended[cfg.Reason]; now.Sub(last.at) <= cfg.ResetWaitDuration {
+		wait = min(max(last.wait*2, cfg.InitialWaitTime), cfg.MaxWaitTime)
+	}
 	if cfg.Wait > 0 {
 		wait = min(max(cfg.Wait, cfg.InitialWaitTime), cfg.MaxWaitTime)
 	}
@@ -813,7 +816,6 @@ func (h *HealthChecker) Taint(cfg TaintConfig) {
 		h.taint.removalTimer = time.AfterFunc(wait, func() { h.expireTaint(cfg, gen) })
 	}
 	h.taint.cfg = cfg
-	h.taint.lastRemoval = now
 	h.taint.waitTime = wait
 	h.isTainted.Store(true)
 	h.mu.Unlock()
@@ -932,8 +934,17 @@ func (h *HealthChecker) removeTaintLocked() {
 		h.taint.removalTimer = nil
 	}
 	h.taint.gen++
-	h.taint.lastRemoval = time.Now()
+	h.endTaintLocked(time.Now())
 	h.isTainted.Store(false)
+}
+
+// endTaintLocked remembers the current taint's wait, which the next one of its
+// kind doubles if it comes soon.
+func (h *HealthChecker) endTaintLocked(now time.Time) {
+	if h.taint.ended == nil {
+		h.taint.ended = make(map[string]endedTaint, 3)
+	}
+	h.taint.ended[h.taint.cfg.Reason] = endedTaint{h.taint.waitTime, now}
 }
 
 func (h *HealthChecker) logRemoved() {

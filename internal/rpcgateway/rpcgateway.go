@@ -259,7 +259,7 @@ func NewRPCGateway(config Config) (*RPCGateway, error) {
 	}, nil
 }
 
-// LoadConfig reads a configuration file. Decoding is strict: unknown keys (typos,
+// LoadConfig reads and validates a configuration file. Decoding is strict: unknown keys (typos,
 // removed options such as "metrics") are errors instead of being silently ignored.
 func LoadConfig(file string) (Config, error) {
 	var config Config
@@ -272,7 +272,7 @@ func LoadConfig(file string) (Config, error) {
 	if err := dec.Decode(&config); err != nil && !errors.Is(err, io.EOF) {
 		return config, fmt.Errorf("invalid config %s: %w", file, err)
 	}
-	return config, nil
+	return config, config.validate()
 }
 
 // NewRPCGatewayFromConfigFile creates an instance of RPCGateway from provided configuration file.

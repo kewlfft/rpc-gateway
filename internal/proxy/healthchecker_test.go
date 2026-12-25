@@ -743,3 +743,25 @@ func TestCheckOnce(t *testing.T) {
 	assert.ErrorContains(t, err, "failed to send request")
 	assert.False(t, hc.IsTainted())
 }
+
+// Each kind of taint has its own backoff: another kind in between neither
+// lengthens nor resets it.
+func TestTaintWaitIsPerKind(t *testing.T) {
+	bubble(t, func(t *testing.T) {
+		hc := newCountingChecker(t, "http://unused")
+		defer hc.Stop()
+		for _, want := range []time.Duration{30 * time.Second, time.Minute, 2 * time.Minute, 4 * time.Minute} {
+			hc.TaintHealthCheck()
+			assert.Equal(t, want, hc.taint.waitTime)
+			hc.RemoveTaint()
+			time.Sleep(time.Minute) // past the rate limit's reset, not the health check's
+			hc.TaintRateLimited(0)
+			assert.Equal(t, rateLimitTaintConfig.InitialWaitTime, hc.taint.waitTime)
+			hc.RemoveTaint()
+		}
+		// Taking over a timer taint counts as its own kind too
+		hc.TaintHTTP()
+		hc.TaintHealthCheck()
+		assert.Equal(t, 8*time.Minute, hc.taint.waitTime)
+	})
+}

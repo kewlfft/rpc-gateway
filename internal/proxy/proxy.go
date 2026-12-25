@@ -193,7 +193,6 @@ func appendPath(base, path string) string {
 // head, the part of the body already read, then the rest of it.
 // An error is the provider's if resp.Body recorded one (see stallTimeoutReader), else the client's.
 func (p *Proxy) copyResponse(w http.ResponseWriter, resp *http.Response, head, buf []byte) error {
-	restartWriteTimeout(w)
 	maps.Copy(w.Header(), withoutHopByHop(resp.Header))
 	w.WriteHeader(resp.StatusCode)
 	if _, err := w.Write(head); err != nil {
@@ -289,8 +288,9 @@ func (p *Proxy) logSuccessfulRequest(r *http.Request, name string, status int, s
 var errUpstreamTimeout = errors.New("upstream timeout")
 
 // WriteTimeout is the gateway server's write timeout. The server counts it
-// from the request's arrival; restartWriteTimeout counts it again from the
-// response, so waiting on providers or failing over doesn't eat it.
+// from the request's arrival; restartWriteTimeout counts it again from each read
+// of the response, so neither waiting on providers nor a long response eats it,
+// only a client that takes this long over one read's worth of data.
 const WriteTimeout = 90 * time.Second
 
 func restartWriteTimeout(w http.ResponseWriter) {
@@ -299,7 +299,7 @@ func restartWriteTimeout(w http.ResponseWriter) {
 
 var copyBufPool = sync.Pool{New: func() any { return new(make([]byte, 32<<10)) }}
 
-// maxReadAheadBody caps the response bodies read ahead to look for a
+// maxReadAheadBody caps what is read ahead of a response body to look for a
 // rate-limit error (see forwardRequest); such errors are a few hundred bytes.
 const maxReadAheadBody = 1024
 
@@ -311,6 +311,7 @@ const maxReadAheadBody = 1024
 // either way, and both sides can fail with the same one (connection reset).
 type stallTimeoutReader struct {
 	io.ReadCloser
+	w       http.ResponseWriter // its write timeout restarts after each read
 	timer   *time.Timer
 	timeout time.Duration
 	err     error // first read error other than io.EOF
@@ -320,6 +321,7 @@ func (s *stallTimeoutReader) Read(b []byte) (int, error) {
 	s.timer.Reset(s.timeout)
 	n, err := s.ReadCloser.Read(b)
 	s.timer.Stop()
+	restartWriteTimeout(s.w)
 	if err != nil && err != io.EOF && s.err == nil {
 		s.err = err
 	}
@@ -413,7 +415,7 @@ func (p *Proxy) forwardRequest(w http.ResponseWriter, r *http.Request, rs *reque
 	defer resp.Body.Close()
 	// Headers are in: from now on the timeout applies to each body read, not the total
 	timer.Stop()
-	respBody := &stallTimeoutReader{ReadCloser: resp.Body, timer: timer, timeout: p.timeout}
+	respBody := &stallTimeoutReader{ReadCloser: resp.Body, w: w, timer: timer, timeout: p.timeout}
 	resp.Body = respBody
 
 	// A bad request (e.g. a GET, malformed JSON) gets the same answer from every
@@ -439,26 +441,37 @@ func (p *Proxy) forwardRequest(w http.ResponseWriter, r *http.Request, rs *reque
 			if hc := target.httpChecker; hc != nil {
 				hc.TaintRateLimited(retryAfter(resp.Header)) // handleProviderFailure's taint is then a no-op
 			}
+		} else if r.Method != http.MethodPost && resp.StatusCode < 500 {
+			// A redirect or a 404 to a non-POST (a browser, an uptime probe, a
+			// Tron GET) says nothing about the provider's RPC
+			return forwardRetry
 		}
 		suspect := resp.StatusCode >= 500 // 429 and others are about the provider
 		p.handleProviderFailure(target, r, rs, suspect, start, resp.StatusCode, nil)
 		return forwardRetry
 	}
 
-	// A small body is read ahead (the read still times out per stallTimeoutReader):
-	// a rate-limit JSON-RPC error in a 2xx is a 429 in all but status. The last
-	// provider's is handed back to the client. A body of unknown length
-	// (chunked) is streamed unread.
+	// A small body, or the start of one of unknown length (chunked), is read ahead
+	// (the read still times out per stallTimeoutReader): a rate-limit JSON-RPC
+	// error in a 2xx is a 429 in all but status. The last provider's is handed
+	// back to the client.
 	buf := copyBufPool.Get().(*[]byte) //nolint:forcetypeassert // the pool only holds *[]byte
 	defer copyBufPool.Put(buf)
 	var head []byte
-	if n := resp.ContentLength; n > 0 && n <= maxReadAheadBody && r.Method != http.MethodHead {
-		head = (*buf)[:n]
-		if _, err := io.ReadFull(respBody, head); err != nil {
-			p.handleProviderFailure(target, r, rs, false, start, resp.StatusCode, err)
+	if n := resp.ContentLength; n != 0 && n <= maxReadAheadBody && r.Method != http.MethodHead {
+		if n < 0 {
+			n = maxReadAheadBody
+		}
+		read, _ := io.ReadFull(respBody, (*buf)[:n]) // short if the body ends first
+		if respBody.err != nil {
+			// Out of time before any answer: as suspect as waiting for the headers
+			timedOut := errors.Is(context.Cause(ctx), errUpstreamTimeout)
+			p.handleProviderFailure(target, r, rs, timedOut, start, resp.StatusCode, respBody.err)
 			return forwardRetry
 		}
-		if resp.StatusCode < 300 && rateLimitedBody(head, resp.Header.Get("Content-Encoding")) {
+		head = (*buf)[:read]
+		// A full buffer is the start of a longer body, not a small error
+		if read < maxReadAheadBody && resp.StatusCode < 300 && rateLimitedBody(head, resp.Header.Get("Content-Encoding")) {
 			if hc := target.httpChecker; hc != nil {
 				hc.TaintRateLimited(retryAfter(resp.Header))
 			}
