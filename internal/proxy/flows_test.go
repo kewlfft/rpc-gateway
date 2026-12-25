@@ -1163,13 +1163,13 @@ func TestChunkedResponsesAreReadAhead(t *testing.T) {
 func TestStallBeforeBodyIsSuspect(t *testing.T) {
 	bubble(t, func(t *testing.T) {
 		var hits atomic.Int32
-		var urls []string
-		for range 4 {
-			urls = append(urls, fakeServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		urls := make([]string, 4)
+		for i := range urls {
+			urls[i] = fakeServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				hits.Add(1)
 				w.(http.Flusher).Flush()
 				time.Sleep(2 * time.Second)
-			})).URL)
+			})).URL
 		}
 		p := newTimeoutProxy(t, 200*time.Millisecond, urls...)
 		assert.Equal(t, http.StatusServiceUnavailable, postRPC(p, "/", nil).Code)

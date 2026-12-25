@@ -123,9 +123,9 @@ func (c Config) validate() error {
 			case t.Connection.HTTP.URL == "" && t.Connection.WebSocket.URL == "":
 				return fmt.Errorf("invalid config: path %q: target %q has no URL", p.Path, t.Name)
 			case !validURL(t.Connection.HTTP.URL, "http"):
-				return fmt.Errorf("invalid config: path %q: target %q: HTTP URL must be http(s)://host...", p.Path, t.Name)
+				return fmt.Errorf("invalid config: path %q: target %q: HTTP URL must be http(s)://host", p.Path, t.Name)
 			case !validURL(t.Connection.WebSocket.URL, "ws"):
-				return fmt.Errorf("invalid config: path %q: target %q: WebSocket URL must be ws(s)://host...", p.Path, t.Name)
+				return fmt.Errorf("invalid config: path %q: target %q: WebSocket URL must be ws(s)://host", p.Path, t.Name)
 			}
 			names[t.Name] = true
 		}

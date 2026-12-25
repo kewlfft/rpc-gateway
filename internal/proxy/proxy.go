@@ -195,7 +195,7 @@ func appendPath(base, path string) string {
 func (p *Proxy) copyResponse(w http.ResponseWriter, resp *http.Response, head, buf []byte) error {
 	maps.Copy(w.Header(), withoutHopByHop(resp.Header))
 	w.WriteHeader(resp.StatusCode)
-	if _, err := w.Write(head); err != nil {
+	if _, err := w.Write(head); err != nil { //nolint:gosec // a proxy passes the answer on as is
 		return err
 	}
 
@@ -300,7 +300,7 @@ func restartWriteTimeout(w http.ResponseWriter) {
 var copyBufPool = sync.Pool{New: func() any { return new(make([]byte, 32<<10)) }}
 
 // maxReadAheadBody caps what is read ahead of a response body to look for a
-// rate-limit error (see forwardRequest); such errors are a few hundred bytes.
+// rate-limit error (see readAhead); such errors are a few hundred bytes.
 const maxReadAheadBody = 1024
 
 // stallTimeoutReader arms the timer for the duration of each Read only, so time
@@ -335,6 +335,24 @@ const (
 	forwardRetry forwardResult = iota // failed before anything was written to the client
 	forwardDone                       // response sent, or client gone / response already committed
 )
+
+// readAhead reads a small body, or the start of one of unknown length (chunked),
+// into buf, and reports whether it is a rate-limit error. The read still times
+// out, and records its error, per stallTimeoutReader.
+func readAhead(method string, resp *http.Response, buf []byte) (head []byte, limited bool) {
+	n := resp.ContentLength
+	if n == 0 || n > maxReadAheadBody || method == http.MethodHead {
+		return nil, false
+	}
+	if n < 0 {
+		n = maxReadAheadBody
+	}
+	read, _ := io.ReadFull(resp.Body, buf[:n]) // short if the body ends first
+	head = buf[:read]
+	// A full buffer is the start of a longer body, not a small error
+	limited = read < maxReadAheadBody && resp.StatusCode < 300 && rateLimitedBody(head, resp.Header.Get("Content-Encoding"))
+	return head, limited
+}
 
 // forwardRequest handles both standard and Tron requests with direct streaming
 // header is the client's header without hop-by-hop fields; it must not be modified.
@@ -451,34 +469,24 @@ func (p *Proxy) forwardRequest(w http.ResponseWriter, r *http.Request, rs *reque
 		return forwardRetry
 	}
 
-	// A small body, or the start of one of unknown length (chunked), is read ahead
-	// (the read still times out per stallTimeoutReader): a rate-limit JSON-RPC
-	// error in a 2xx is a 429 in all but status. The last provider's is handed
-	// back to the client.
+	// A rate-limit JSON-RPC error in a 2xx is a 429 in all but status. The last
+	// provider's is handed back to the client.
 	buf := copyBufPool.Get().(*[]byte) //nolint:forcetypeassert // the pool only holds *[]byte
 	defer copyBufPool.Put(buf)
-	var head []byte
-	if n := resp.ContentLength; n != 0 && n <= maxReadAheadBody && r.Method != http.MethodHead {
-		if n < 0 {
-			n = maxReadAheadBody
+	head, limited := readAhead(r.Method, resp, *buf)
+	if respBody.err != nil {
+		// Out of time before any answer: as suspect as waiting for the headers
+		timedOut := errors.Is(context.Cause(ctx), errUpstreamTimeout)
+		p.handleProviderFailure(target, r, rs, timedOut, start, resp.StatusCode, respBody.err)
+		return forwardRetry
+	}
+	if limited {
+		if hc := target.httpChecker; hc != nil {
+			hc.TaintRateLimited(retryAfter(resp.Header))
 		}
-		read, _ := io.ReadFull(respBody, (*buf)[:n]) // short if the body ends first
-		if respBody.err != nil {
-			// Out of time before any answer: as suspect as waiting for the headers
-			timedOut := errors.Is(context.Cause(ctx), errUpstreamTimeout)
-			p.handleProviderFailure(target, r, rs, timedOut, start, resp.StatusCode, respBody.err)
+		if !last {
+			p.handleProviderFailure(target, r, rs, false, start, resp.StatusCode, &rateLimitedError{})
 			return forwardRetry
-		}
-		head = (*buf)[:read]
-		// A full buffer is the start of a longer body, not a small error
-		if read < maxReadAheadBody && resp.StatusCode < 300 && rateLimitedBody(head, resp.Header.Get("Content-Encoding")) {
-			if hc := target.httpChecker; hc != nil {
-				hc.TaintRateLimited(retryAfter(resp.Header))
-			}
-			if !last {
-				p.handleProviderFailure(target, r, rs, false, start, resp.StatusCode, &rateLimitedError{})
-				return forwardRetry
-			}
 		}
 	}
 

@@ -708,7 +708,7 @@ func TestBlockRateIsMeasuredEarlyAndOnShortIntervals(t *testing.T) {
 			if k == 0 {
 				at = first.Add(tc.firstLatency)
 			}
-			hc.setBlockNumber(uint64(at.Sub(first)/time.Millisecond), at)
+			hc.setBlockNumber(uint64(at.Sub(first)/time.Millisecond), at) //nolint:gosec // never negative
 		}
 		s := hc.sample.Load()
 		assert.True(t, s.rateOK, "interval %v", tc.interval)

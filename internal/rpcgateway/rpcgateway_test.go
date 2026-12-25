@@ -142,7 +142,7 @@ func TestConfigValidation(t *testing.T) {
 	c := valid()
 	c.Proxies[0].Path, c.Proxies[0].ChainType = "eth/mainnet", "tron"
 	c.Proxies[0].Targets[0].Connection = proxy.ConnectionConfig{
-		HTTP:      proxy.HTTPConnection{URL: "https://user:pass@a:8545/v1?key=x"},
+		HTTP:      proxy.HTTPConnection{URL: "https://user:pass@a:8545/v1?key=x"}, //nolint:gosec // made up
 		WebSocket: proxy.WebSocketConnection{URL: "wss://a/ws"},
 	}
 	require.NoError(t, c.validate())
