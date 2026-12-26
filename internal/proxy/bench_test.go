@@ -54,10 +54,7 @@ func newBenchProxy(b *testing.B) *Proxy {
 			Connection: ConnectionConfig{HTTP: HTTPConnection{URL: "http://upstream.invalid/"}},
 		})
 	}
-	p, err := NewProxy(config)
-	if err != nil {
-		b.Fatal(err)
-	}
+	p := NewProxy(config)
 	for _, target := range p.targets {
 		target.httpChecker.httpClient.Transport = memTransport{}
 	}
@@ -160,10 +157,7 @@ func BenchmarkServeHTTPLoopback(b *testing.B) {
 		Name:       "p0",
 		Connection: ConnectionConfig{HTTP: HTTPConnection{URL: upstream.URL}},
 	}}
-	p, err := NewProxy(config)
-	if err != nil {
-		b.Fatal(err)
-	}
+	p := NewProxy(config)
 	gateway := httptest.NewUnstartedServer(p)
 	gateway.Config.ConnState = countNew(&gatewayConns)
 	gateway.Start()

@@ -14,6 +14,8 @@ import (
 	"time"
 
 	jsonv2 "encoding/json/v2"
+
+	"github.com/gorilla/websocket"
 )
 
 type JSONRPCError struct {
@@ -30,8 +32,7 @@ func parseHex(s string) (uint64, error) {
 	return strconv.ParseUint(s, 16, 64)
 }
 
-// rateLimitedError is a health check or WebSocket dial answered with HTTP 429, or with a
-// rate-limit JSON-RPC error; wait is the provider's Retry-After hint (0 if none).
+// rateLimitedError is a provider's HTTP 429, or its rate-limit JSON-RPC error; wait is the provider's Retry-After hint (0 if none).
 type rateLimitedError struct{ wait time.Duration }
 
 func (e *rateLimitedError) Error() string { return "rate limited" }
@@ -119,7 +120,7 @@ func setHeaders(req *http.Request, headers map[string]string) {
 	}
 }
 
-// statusError describes a non-200 health check response.
+// statusError describes a failed provider response.
 func statusError(resp *http.Response) error {
 	if resp.StatusCode == http.StatusTooManyRequests {
 		return &rateLimitedError{retryAfter(resp.Header)}
@@ -127,16 +128,26 @@ func statusError(resp *http.Response) error {
 	return fmt.Errorf("unexpected status code: %d", resp.StatusCode)
 }
 
-// dialError adds to a failed WebSocket dial the handshake's HTTP status, which
-// says why (e.g. 403 IP blocked, 429 rate limited); resp is nil without one.
-func dialError(err error, resp *http.Response) error {
-	if resp == nil {
-		return err
+// dialWebSocket opens a WebSocket connection to a provider. The error of a refused
+// handshake has its HTTP status, which says why (e.g. 403 IP blocked, 429 rate limited).
+func dialWebSocket(ctx context.Context, url string, timeout time.Duration) (*websocket.Conn, error) {
+	dialer := websocket.Dialer{
+		HandshakeTimeout:  timeout,
+		ReadBufferSize:    bufferSize,
+		WriteBufferSize:   bufferSize,
+		EnableCompression: true,
 	}
-	return fmt.Errorf("%w (%w)", err, statusError(resp))
+	conn, resp, err := dialer.DialContext(ctx, url, nil)
+	if resp != nil {
+		_ = resp.Body.Close() // handshake response: nothing to read
+		if err != nil {
+			err = fmt.Errorf("%w (%w)", err, statusError(resp))
+		}
+	}
+	return conn, err
 }
 
-// sha256PrecompileProbe is eth_call against the EVM SHA-256 precompile (0x02).
+// Input and result of an eth_call to the EVM SHA-256 precompile (0x02).
 // The precompile returns a deterministic hash of the calldata, proving the node
 // executed EVM/precompile logic — not merely stubbed eth_call or echoed input.
 const (
@@ -144,52 +155,14 @@ const (
 	sha256PrecompileExpect = "0x5f78c33274e43fa9de5659265c1d917e25c03722dcb0b8d27db8d5feaa813953"
 )
 
-func performEthCallHealthCheck(ctx context.Context, client *http.Client, url string, headers map[string]string) error {
-	const ethCallRaw = `{
-		"method": "eth_call",
-		"params": [
-			{
-				"to": "0x0000000000000000000000000000000000000002",
-				"data": "` + sha256PrecompileInput + `"
-			},
-			"latest"
-		],
-		"id": 1,
-		"jsonrpc": "2.0"
-	}`
-
-	req, err := newPost(ctx, url, ethCallRaw, headers)
+func (h *HealthChecker) callSHA256(ctx context.Context) error {
+	call := map[string]string{"to": "0x0000000000000000000000000000000000000002", "data": sha256PrecompileInput}
+	resp, err := h.call(ctx, "eth_call", call, "latest")
 	if err != nil {
-		return fmt.Errorf("ethCallHealth: new request: %w", err)
+		return err
 	}
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return fmt.Errorf("ethCallHealth: do request: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("ethCallHealth: %w", statusError(resp))
-	}
-
-	var result JSONRPCResponse
-	if err := jsonv2.UnmarshalRead(resp.Body, &result); err != nil {
-		return fmt.Errorf("ethCallHealth: decode: %w", err)
-	}
-	if err := result.Error.err(); err != nil {
-		return fmt.Errorf("ethCallHealth: %w", err)
-	}
-	if result.Result == nil || result.Result == "" {
-		return fmt.Errorf("ethCallHealth: empty result")
-	}
-
-	resultStr, ok := result.Result.(string)
-	if !ok {
-		return fmt.Errorf("invalid result type")
-	}
-	if !strings.EqualFold(resultStr, sha256PrecompileExpect) {
-		return fmt.Errorf("ethCallHealth: unexpected result %q", resultStr)
+	if result, _ := resp.Result.(string); !strings.EqualFold(result, sha256PrecompileExpect) {
+		return fmt.Errorf("unexpected result %v", resp.Result)
 	}
 	return nil
 }

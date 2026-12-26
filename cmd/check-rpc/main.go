@@ -33,14 +33,13 @@ type result struct {
 func endpoints(cfg rpcgateway.Config, timeout time.Duration) []result {
 	var out []result
 	for _, p := range cfg.Proxies {
-		pathTimeout, _ := time.ParseDuration(p.Timeout) // validated by LoadConfig
 		for _, t := range p.Targets {
 			for _, e := range []struct{ kind, url string }{
 				{"http", t.Connection.HTTP.URL}, {"websocket", t.Connection.WebSocket.URL},
 			} {
 				if e.url != "" {
 					out = append(out, result{HealthCheckerConfig: proxy.HealthCheckerConfig{
-						Logger: slog.New(slog.DiscardHandler), URL: e.url, Name: t.Name, Timeout: cmp.Or(timeout, pathTimeout), Path: p.Path,
+						Logger: slog.New(slog.DiscardHandler), URL: e.url, Name: t.Name, Timeout: cmp.Or(timeout, p.Timeout), Path: p.Path,
 						ChainType: p.ChainType, ConnectionType: e.kind, Headers: t.Connection.HTTP.Headers,
 					}})
 				}

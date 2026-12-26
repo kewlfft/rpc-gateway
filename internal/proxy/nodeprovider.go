@@ -12,22 +12,14 @@ type NodeProvider struct {
 	wsChecker   *HealthChecker
 }
 
-func NewNodeProvider(config NodeProviderConfig, timeout time.Duration, logger *slog.Logger) *NodeProvider {
+// NewNodeProvider creates a provider; a checker is nil if it has no URL of that kind.
+func NewNodeProvider(config NodeProviderConfig, timeout time.Duration, logger *slog.Logger, httpChecker, wsChecker *HealthChecker) *NodeProvider {
 	var wsProxy *WebSocketProxy
 	if config.Connection.WebSocket.URL != "" {
 		wsProxy = NewWebSocketProxy(config.Connection.WebSocket.URL, timeout, logger)
 	}
 
-	return &NodeProvider{
-		config:  config,
-		wsProxy: wsProxy,
-	}
-}
-
-// SetHealthCheckers sets the health checkers for the provider
-func (n *NodeProvider) SetHealthCheckers(httpChecker, wsChecker *HealthChecker) {
-	n.httpChecker = httpChecker
-	n.wsChecker = wsChecker
+	return &NodeProvider{config, wsProxy, httpChecker, wsChecker}
 }
 
 // HealthChecker returns the health checker for the given connection type.

@@ -89,7 +89,7 @@ func TestPerformEthCallHealthCheckErrors(t *testing.T) {
 		err := performEthCallHealthCheck(t.Context(), client, server.URL, nil)
 
 		assert.Error(t, err)
-		assert.ErrorContains(t, err, "decode:")
+		assert.ErrorContains(t, err, "decode response")
 	})
 
 	t.Run("expect error when server timeouts", func(t *testing.T) {
@@ -161,4 +161,8 @@ func TestHealthCheckDoesNotFollowRedirects(t *testing.T) {
 	t.Cleanup(hc.Stop)
 	hc.CheckAndSetHealth()
 	assert.True(t, hc.IsTainted())
+}
+
+func performEthCallHealthCheck(ctx context.Context, client *http.Client, url string, headers map[string]string) error {
+	return (&HealthChecker{config: HealthCheckerConfig{URL: url, Headers: headers}, httpClient: client}).callSHA256(ctx)
 }

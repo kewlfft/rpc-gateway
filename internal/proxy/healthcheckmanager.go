@@ -30,7 +30,7 @@ type HealthCheckManager struct {
 }
 
 // NewHealthCheckManager creates a new health check manager
-func NewHealthCheckManager(config Config) (*HealthCheckManager, error) {
+func NewHealthCheckManager(config Config) *HealthCheckManager {
 	checkers := make([]*HealthChecker, 0, len(config.Targets)*2) // *2 for both HTTP and WebSocket
 
 	// Create the manager first so we can use it in the callbacks
@@ -81,7 +81,7 @@ func NewHealthCheckManager(config Config) (*HealthCheckManager, error) {
 				InitialDelay:   initialDelay,
 			})
 
-			checker.SetBlockNumberUpdateCallback(func() { hcm.checkBlockLag(time.Now()) })
+			checker.onBlockNumberUpdate = func() { hcm.checkBlockLag(time.Now()) }
 			checker.peerInService = func() bool { return hcm.peerInService(checker) }
 			checker.onTaintLifted = hcm.closeLaggingSessions
 
@@ -91,7 +91,7 @@ func NewHealthCheckManager(config Config) (*HealthCheckManager, error) {
 	}
 
 	hcm.checkers = checkers
-	return hcm, nil
+	return hcm
 }
 
 // Start starts all health checkers (non-blocking)

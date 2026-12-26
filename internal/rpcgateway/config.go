@@ -1,6 +1,8 @@
 package rpcgateway
 
 import (
+	"time"
+
 	"github.com/kewlfft/rpc-gateway/internal/proxy"
 )
 
@@ -21,7 +23,7 @@ type ProxyConfig struct {
 	// Chain type (e.g., "evm", "solana", "tron")
 	ChainType string `yaml:"chainType,omitempty"`
 	// Request timeout for upstream calls
-	Timeout string `yaml:"timeout"`
+	Timeout time.Duration `yaml:"timeout"`
 	// Health check configuration
 	HealthChecks proxy.HealthCheckConfig `yaml:"healthChecks"`
 	// List of RPC providers to use

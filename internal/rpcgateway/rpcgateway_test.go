@@ -21,7 +21,7 @@ func TestProviderRandomization(t *testing.T) {
 		Proxies: []ProxyConfig{
 			{
 				Path:    "test",
-				Timeout: "1s",
+				Timeout: time.Second,
 				HealthChecks: proxy.HealthCheckConfig{
 					Interval:           time.Second,
 					BlockDiffThreshold: 2,
@@ -63,7 +63,7 @@ func TestSetRandomizeProvidersShufflesOnlyOnce(t *testing.T) {
 		RandomizeProviders: true, // already shuffled by the constructor
 		Proxies: []ProxyConfig{{
 			Path:         "test",
-			Timeout:      "1s",
+			Timeout:      time.Second,
 			HealthChecks: proxy.HealthCheckConfig{Interval: time.Second},
 		}},
 	}
@@ -132,7 +132,7 @@ func TestConfigValidation(t *testing.T) {
 			Port: "3000",
 			Proxies: []ProxyConfig{{
 				Path:         "validation",
-				Timeout:      "1s",
+				Timeout:      time.Second,
 				HealthChecks: proxy.HealthCheckConfig{Interval: time.Minute, BlockDiffThreshold: 2},
 				Targets: []proxy.NodeProviderConfig{
 					{Name: "a", Connection: proxy.ConnectionConfig{HTTP: proxy.HTTPConnection{URL: "http://a"}}},
@@ -157,8 +157,8 @@ func TestConfigValidation(t *testing.T) {
 		"no port":          {func(c *Config) { c.Port = "" }, "port"},
 		"no path":          {func(c *Config) { c.Proxies[0].Path = "" }, "path"},
 		"duplicate path":   {func(c *Config) { c.Proxies = append(c.Proxies, c.Proxies[0]) }, "duplicate path"},
-		"no timeout":       {func(c *Config) { c.Proxies[0].Timeout = "" }, "timeout"},
-		"zero timeout":     {func(c *Config) { c.Proxies[0].Timeout = "0s" }, "timeout"},
+		"no timeout":       {func(c *Config) { c.Proxies[0].Timeout = 0 }, "timeout"},
+		"negative timeout": {func(c *Config) { c.Proxies[0].Timeout = -time.Second }, "timeout"},
 		"no interval":      {func(c *Config) { c.Proxies[0].HealthChecks.Interval = 0 }, "interval"},
 		"no targets":       {func(c *Config) { c.Proxies[0].Targets = nil }, "no targets"},
 		"unnamed target":   {func(c *Config) { c.Proxies[0].Targets[0].Name = "" }, "without a name"},
@@ -193,7 +193,7 @@ func TestStopClosesWebSockets(t *testing.T) {
 	}))
 	t.Cleanup(upstream.Close)
 	config := Config{Port: "0", Proxies: []ProxyConfig{{
-		Path: "ws", Timeout: "1s", HealthChecks: proxy.HealthCheckConfig{Interval: time.Minute},
+		Path: "ws", Timeout: time.Second, HealthChecks: proxy.HealthCheckConfig{Interval: time.Minute},
 		Targets: []proxy.NodeProviderConfig{{Name: "p", Connection: proxy.ConnectionConfig{
 			WebSocket: proxy.WebSocketConnection{URL: "ws" + strings.TrimPrefix(upstream.URL, "http")},
 		}}},

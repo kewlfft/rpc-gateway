@@ -3,7 +3,6 @@ package proxy
 import (
 	"cmp"
 	"context"
-	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
@@ -27,43 +26,48 @@ type JSONRPCResponse struct {
 	Error  *JSONRPCError `json:"error,omitempty"`
 }
 
-type jsonRPCRequest[P any] struct {
+type jsonRPCRequest struct {
 	JSONRPC string `json:"jsonrpc"`
 	ID      int    `json:"id"`
 	Method  string `json:"method"`
-	Params  P      `json:"params"`
+	Params  []any  `json:"params"`
 }
 
-// makeJSONRPCCall makes an optimized JSON-RPC call (generic params via Go 1.27 methods).
-func (h *HealthChecker) makeJSONRPCCall[P any](ctx context.Context, method string, params P) (*JSONRPCResponse, error) {
-	bodyData, err := jsonv2.Marshal(jsonRPCRequest[P]{"2.0", 1, method, params}, jsontext.EscapeForHTML(false))
+// call makes a JSON-RPC call over HTTP.
+func (h *HealthChecker) call(ctx context.Context, method string, params ...any) (*JSONRPCResponse, error) {
+	bodyData, err := jsonv2.Marshal(jsonRPCRequest{"2.0", 1, method, params})
 	if err != nil {
 		return nil, fmt.Errorf("failed to encode request: %w", err)
 	}
 
-	req, err := newPost(ctx, h.config.URL, string(bodyData), h.config.Headers)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create request: %w", err)
-	}
-
-	resp, err := h.httpClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("failed to send request: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, statusError(resp) // Close drains the body (Go 1.27), keeping the connection
-	}
-
 	var out JSONRPCResponse
-	if err := jsonv2.UnmarshalRead(resp.Body, &out); err != nil {
-		return nil, fmt.Errorf("failed to decode response: %w", err)
+	if err := h.post(ctx, h.config.URL, string(bodyData), &out); err != nil {
+		return nil, err
 	}
 	if err := out.Error.err(); err != nil {
 		return nil, err
 	}
 	return &out, nil
+}
+
+// post sends body to url with the provider's headers and decodes the answer into out.
+func (h *HealthChecker) post(ctx context.Context, url, body string, out any) error {
+	req, err := newPost(ctx, url, body, h.config.Headers)
+	if err != nil {
+		return fmt.Errorf("failed to create request: %w", err)
+	}
+	resp, err := h.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("failed to send request: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return statusError(resp) // Close drains the body (Go 1.27), keeping the connection
+	}
+	if err := jsonv2.UnmarshalRead(resp.Body, out); err != nil {
+		return fmt.Errorf("failed to decode response: %w", err)
+	}
+	return nil
 }
 
 // TaintConfig defines the taint behavior parameters
@@ -137,9 +141,6 @@ type HealthCheckerConfig struct {
 	InitialDelay   time.Duration
 }
 
-// BlockNumberUpdateCallback is called after a health checker records a new block sample
-type BlockNumberUpdateCallback func()
-
 // blockSample is a block number and when it was received.
 type blockSample struct {
 	block  uint64
@@ -190,7 +191,7 @@ type HealthChecker struct {
 	taint TaintState
 
 	// Called after each successful block number update; set before Start
-	onBlockNumberUpdate BlockNumberUpdateCallback
+	onBlockNumberUpdate func()
 	// Called when what the endpoint serves is judged wrong (block lag or
 	// wrong chain), to end sessions open on it; set before Start
 	onUnhealthy func()
@@ -249,30 +250,19 @@ func (h *HealthChecker) checkSolanaSlotViaWebSocket(conn *websocket.Conn) (block
 	}
 	subID := subResp.Result
 
-	var msg map[string]any
+	var msg struct {
+		Method string
+		Params struct{ Result struct{ Slot *uint64 } }
+	}
 	if err := conn.ReadJSON(&msg); err != nil {
-		if websocket.IsUnexpectedCloseError(err) {
-			return blockSample{}, fmt.Errorf("websocket closed unexpectedly: %w", err)
-		}
-		if errors.Is(err, websocket.ErrCloseSent) {
-			return blockSample{}, fmt.Errorf("websocket close sent: %w", err)
-		}
 		return blockSample{}, fmt.Errorf("slot notification failed: %w", err)
 	}
-
-	method, _ := msg["method"].(string)
-	if method != "slotNotification" {
-		return blockSample{}, fmt.Errorf("unexpected notification method: %s", method)
+	slot := msg.Params.Result.Slot
+	if msg.Method != "slotNotification" || slot == nil {
+		return blockSample{}, fmt.Errorf("unexpected slot notification: method %q", msg.Method)
 	}
 
-	params, _ := msg["params"].(map[string]any)
-	result, _ := params["result"].(map[string]any)
-	slot, ok := result["slot"].(float64)
-	if !ok {
-		return blockSample{}, fmt.Errorf("invalid slot format")
-	}
-
-	sample := blockSample{block: uint64(slot), at: time.Now()}
+	sample := blockSample{block: *slot, at: time.Now()}
 
 	// Unsubscribe
 	_ = conn.WriteJSON(map[string]any{
@@ -306,7 +296,7 @@ func (h *HealthChecker) fingerprints() bool {
 // wsCallString sends one JSON-RPC request without params on conn and returns
 // its string result, which must not be empty.
 func wsCallString(conn *websocket.Conn, id int, method string) (string, error) {
-	if err := conn.WriteJSON(jsonRPCRequest[[]any]{"2.0", id, method, []any{}}); err != nil {
+	if err := conn.WriteJSON(jsonRPCRequest{"2.0", id, method, []any{}}); err != nil {
 		return "", fmt.Errorf("%s request failed: %w", method, err)
 	}
 	var resp struct {
@@ -358,7 +348,7 @@ func (h *HealthChecker) checkEVMBlockNumberViaWebSocket(conn *websocket.Conn, wi
 
 // fetchHexResult makes an HTTP JSON-RPC call without params and parses its hex result.
 func (h *HealthChecker) fetchHexResult(ctx context.Context, method string) (uint64, error) {
-	rpcResp, err := h.makeJSONRPCCall(ctx, method, []any{})
+	rpcResp, err := h.call(ctx, method)
 	if err != nil {
 		return 0, err
 	}
@@ -393,127 +383,19 @@ func (h *HealthChecker) blockCheckMethod() string {
 func (h *HealthChecker) checkBlockNumber(ctx context.Context, withNetwork bool) (blockSample, error) {
 	withNetwork = (withNetwork || h.Network() == "") && h.fingerprints()
 	var sample blockSample
-
+	var err error
 	switch {
 	case h.config.ConnectionType == "websocket":
-		// Create a custom dialer with timeout from config
-		dialer := websocket.Dialer{
-			HandshakeTimeout:  h.config.Timeout,
-			ReadBufferSize:    16384,
-			WriteBufferSize:   16384,
-			EnableCompression: true,
-		}
-
-		conn, resp, err := dialer.DialContext(ctx, h.config.URL, nil)
-		if resp != nil {
-			_ = resp.Body.Close() // handshake response: nothing to read
-		}
-		if err != nil {
-			return sample, dialError(err, resp)
-		}
-		defer conn.Close()
-
-		// Set deadline based on context timeout
-		deadline, ok := ctx.Deadline()
-		if !ok {
-			deadline = time.Now().Add(h.config.Timeout)
-		}
-		_ = conn.SetReadDeadline(deadline)
-
-		if h.config.ChainType == "solana" {
-			sample, err = h.checkSolanaSlotViaWebSocket(conn)
-		} else {
-			sample, err = h.checkEVMBlockNumberViaWebSocket(conn, withNetwork)
-		}
-		if err != nil {
-			return blockSample{}, err
-		}
-
+		sample, err = h.checkWebSocketBlock(ctx, withNetwork)
 	case h.config.ChainType == "solana":
-		// Make optimized JSON-RPC call
-		rpcResp, err := h.makeJSONRPCCall(ctx, "getSlot", []any{map[string]string{"commitment": "processed"}})
-		if err != nil {
-			return sample, err
-		}
-
-		// Parse result to uint64
-		result, ok := rpcResp.Result.(float64)
-		if !ok {
-			return sample, fmt.Errorf("invalid result type for getSlot")
-		}
-		sample = blockSample{block: uint64(result), at: time.Now()}
-		if withNetwork {
-			rpcResp, err := h.makeJSONRPCCall(ctx, "getGenesisHash", []any{})
-			if err != nil {
-				return sample, fmt.Errorf("getGenesisHash: %w", err)
-			}
-			genesis, _ := rpcResp.Result.(string)
-			if genesis == "" {
-				return sample, errors.New("invalid result for getGenesisHash")
-			}
-			h.setNetwork(genesis)
-		}
-
+		sample, err = h.checkSolanaBlock(ctx, withNetwork)
 	case h.config.ChainType == "tron":
-		var response struct {
-			BlockID     string `json:"blockID"`
-			BlockHeader struct {
-				RawData struct {
-					Number uint64 `json:"number"`
-				} `json:"raw_data"`
-			} `json:"block_header"`
-		}
-
-		// Latest block header only: getnowblock returns the whole block with
-		// its transactions (~275 KB), slow enough to time out over long paths
-		req, err := newPost(ctx, appendPath(h.config.URL, "/wallet/getblock"), `{"detail":false}`, h.config.Headers)
-		if err != nil {
-			return sample, fmt.Errorf("failed to create request: %w", err)
-		}
-
-		// Send the request
-		resp, err := h.httpClient.Do(req)
-		if err != nil {
-			return sample, fmt.Errorf("failed to send request: %w", err)
-		}
-		defer resp.Body.Close()
-
-		// Check response status
-		if resp.StatusCode != http.StatusOK {
-			return sample, statusError(resp)
-		}
-
-		if err := jsonv2.UnmarshalRead(resp.Body, &response); err != nil {
-			return sample, fmt.Errorf("failed to decode response: %w", err)
-		}
-
-		// A node that doesn't know the request may answer {}: no block, not block 0
-		if response.BlockHeader.RawData.Number == 0 {
-			return sample, errors.New("no block number in response")
-		}
-		sample = blockSample{block: response.BlockHeader.RawData.Number, at: time.Now()}
-		if withNetwork {
-			genesis, err := h.tronGenesisHash(ctx)
-			if err != nil {
-				return sample, err
-			}
-			h.setNetwork(genesis)
-		}
-
+		sample, err = h.checkTronBlock(ctx, withNetwork)
 	default:
-		block, err := h.fetchHexResult(ctx, "eth_blockNumber")
-		if err != nil {
-			return sample, err
-		}
-		at := time.Now()
-		if withNetwork {
-			id, err := h.fetchHexResult(ctx, "eth_chainId")
-			if err != nil {
-				return sample, fmt.Errorf("eth_chainId: %w", err)
-			}
-			h.setNetwork(strconv.FormatUint(id, 10))
-		}
-		sample = blockSample{block: block, at: at}
+		sample, err = h.checkEVMBlock(ctx, withNetwork)
+	}
+	if err != nil {
+		return blockSample{}, err
 	}
 
 	// Common debug log
@@ -527,26 +409,110 @@ func (h *HealthChecker) checkBlockNumber(ctx context.Context, withNetwork bool) 
 	return sample, nil
 }
 
+// checkWebSocketBlock is checkBlockNumber for a WebSocket endpoint.
+func (h *HealthChecker) checkWebSocketBlock(ctx context.Context, withNetwork bool) (blockSample, error) {
+	conn, err := dialWebSocket(ctx, h.config.URL, h.config.Timeout)
+	if err != nil {
+		return blockSample{}, err
+	}
+	defer conn.Close()
+
+	// Set deadline based on context timeout
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		deadline = time.Now().Add(h.config.Timeout)
+	}
+	_ = conn.SetReadDeadline(deadline)
+
+	if h.config.ChainType == "solana" {
+		return h.checkSolanaSlotViaWebSocket(conn)
+	}
+	return h.checkEVMBlockNumberViaWebSocket(conn, withNetwork)
+}
+
+// checkSolanaBlock is checkBlockNumber for Solana over HTTP.
+func (h *HealthChecker) checkSolanaBlock(ctx context.Context, withNetwork bool) (blockSample, error) {
+	rpcResp, err := h.call(ctx, "getSlot", map[string]string{"commitment": "processed"})
+	if err != nil {
+		return blockSample{}, err
+	}
+
+	// Parse result to uint64
+	result, ok := rpcResp.Result.(float64)
+	if !ok {
+		return blockSample{}, fmt.Errorf("invalid result type for getSlot")
+	}
+	sample := blockSample{block: uint64(result), at: time.Now()}
+	if withNetwork {
+		rpcResp, err := h.call(ctx, "getGenesisHash")
+		if err != nil {
+			return blockSample{}, fmt.Errorf("getGenesisHash: %w", err)
+		}
+		genesis, _ := rpcResp.Result.(string)
+		if genesis == "" {
+			return blockSample{}, errors.New("invalid result for getGenesisHash")
+		}
+		h.setNetwork(genesis)
+	}
+	return sample, nil
+}
+
+// checkTronBlock is checkBlockNumber for Tron.
+func (h *HealthChecker) checkTronBlock(ctx context.Context, withNetwork bool) (blockSample, error) {
+	var response struct {
+		BlockHeader struct {
+			RawData struct {
+				Number uint64 `json:"number"`
+			} `json:"raw_data"`
+		} `json:"block_header"`
+	}
+
+	// Latest block header only: getnowblock returns the whole block with
+	// its transactions (~275 KB), slow enough to time out over long paths
+	if err := h.post(ctx, appendPath(h.config.URL, "/wallet/getblock"), `{"detail":false}`, &response); err != nil {
+		return blockSample{}, err
+	}
+
+	// A node that doesn't know the request may answer {}: no block, not block 0
+	if response.BlockHeader.RawData.Number == 0 {
+		return blockSample{}, errors.New("no block number in response")
+	}
+	sample := blockSample{block: response.BlockHeader.RawData.Number, at: time.Now()}
+	if withNetwork {
+		genesis, err := h.tronGenesisHash(ctx)
+		if err != nil {
+			return blockSample{}, err
+		}
+		h.setNetwork(genesis)
+	}
+	return sample, nil
+}
+
+// checkEVMBlock is checkBlockNumber for EVM chains over HTTP.
+func (h *HealthChecker) checkEVMBlock(ctx context.Context, withNetwork bool) (blockSample, error) {
+	block, err := h.fetchHexResult(ctx, "eth_blockNumber")
+	if err != nil {
+		return blockSample{}, err
+	}
+	at := time.Now()
+	if withNetwork {
+		id, err := h.fetchHexResult(ctx, "eth_chainId")
+		if err != nil {
+			return blockSample{}, fmt.Errorf("eth_chainId: %w", err)
+		}
+		h.setNetwork(strconv.FormatUint(id, 10))
+	}
+	return blockSample{block: block, at: at}, nil
+}
+
 // tronGenesisHash returns the hash of block 0, which tells Tron mainnet from
 // its testnets (Nile, Shasta).
 func (h *HealthChecker) tronGenesisHash(ctx context.Context) (string, error) {
-	req, err := newPost(ctx, appendPath(h.config.URL, "/wallet/getblockbynum"), `{"num":0}`, h.config.Headers)
-	if err != nil {
-		return "", fmt.Errorf("failed to create request: %w", err)
-	}
-	resp, err := h.httpClient.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("getblockbynum 0: failed to send request: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("getblockbynum 0: %w", statusError(resp))
-	}
 	var block struct {
 		BlockID string `json:"blockID"`
 	}
-	if err := jsonv2.UnmarshalRead(resp.Body, &block); err != nil {
-		return "", fmt.Errorf("getblockbynum 0: failed to decode response: %w", err)
+	if err := h.post(ctx, appendPath(h.config.URL, "/wallet/getblockbynum"), `{"num":0}`, &block); err != nil {
+		return "", fmt.Errorf("getblockbynum 0: %w", err)
 	}
 	if block.BlockID == "" {
 		return "", errors.New("getblockbynum 0: no blockID in response")
@@ -563,7 +529,7 @@ func (h *HealthChecker) checkEthCall(c context.Context) error {
 		return nil
 	}
 
-	if err := performEthCallHealthCheck(c, h.httpClient, h.config.URL, h.config.Headers); err != nil {
+	if err := h.callSHA256(c); err != nil {
 		h.config.Logger.Error("eth_call health check failed",
 			"connectionType", h.config.ConnectionType,
 			"error", err,
@@ -677,18 +643,6 @@ func (h *HealthChecker) liftRecheckTaint() {
 	h.logRemoved()
 }
 
-// SetUnhealthyCallback sets the function called when the endpoint is found
-// lagging or on the wrong chain. It must be called before Start.
-func (h *HealthChecker) SetUnhealthyCallback(callback func()) {
-	h.onUnhealthy = callback
-}
-
-// SetBlockNumberUpdateCallback sets the function called after each block number update.
-// It must be called before Start.
-func (h *HealthChecker) SetBlockNumberUpdateCallback(callback BlockNumberUpdateCallback) {
-	h.onBlockNumberUpdate = callback
-}
-
 // checkAndSetBlockNumberHealth records a new block sample and runs the
 // manager's gates on it; false if the block number could not be fetched.
 // A recovering endpoint re-reads its chain ID, in case its URL now serves another
@@ -714,11 +668,6 @@ func (h *HealthChecker) checkAndSetBlockNumberHealth(recovering bool) bool {
 // checkAndSetEthCallHealth runs the eth_call probe every second cycle, and
 // always for a recovering endpoint; false if it failed.
 func (h *HealthChecker) checkAndSetEthCallHealth(force bool) bool {
-	// Skip eth_call check for non-EVM chains
-	if h.config.ChainType != "evm" {
-		return true
-	}
-
 	// Run eth_call check only on every second health cycle, starting from the second one.
 	// Sequence per provider: 1st call -> skip, 2nd -> run, 3rd -> skip, 4th -> run, ...
 	if h.ethCallCheckCounter.Add(1)%2 != 0 && !force {
@@ -795,11 +744,7 @@ func (h *HealthChecker) runHealthChecker(c context.Context, first time.Time) {
 func (h *HealthChecker) Stop() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.taint.gen++ // invalidates a probe in flight
-	if h.taint.removalTimer != nil {
-		h.taint.removalTimer.Stop()
-		h.taint.removalTimer = nil
-	}
+	h.cancelRemovalLocked()
 }
 
 // IsHealthy reports whether the endpoint may serve: not tainted, and on the
@@ -842,13 +787,7 @@ func (h *HealthChecker) Taint(cfg TaintConfig) {
 		wait = min(max(cfg.Wait, cfg.InitialWaitTime), cfg.MaxWaitTime)
 	}
 
-	// Cancel old timer (AfterFunc timers have no channel to drain); gen
-	// guards against one that already fired
-	if h.taint.removalTimer != nil {
-		h.taint.removalTimer.Stop()
-		h.taint.removalTimer = nil
-	}
-	h.taint.gen++
+	h.cancelRemovalLocked()
 	if cfg.Recheck {
 		h.taint.until = now.Add(wait)
 	} else {
@@ -929,6 +868,15 @@ func (h *HealthChecker) taintCheckFailure(detail string, err error) {
 	h.TaintHealthCheck(detail)
 }
 
+// taintLiveFailure taints after a failed live request or WebSocket dial.
+func (h *HealthChecker) taintLiveFailure(err error) {
+	if rl, ok := errors.AsType[*rateLimitedError](err); ok {
+		h.TaintRateLimited(rl.wait)
+		return
+	}
+	h.TaintHTTP()
+}
+
 // TaintHTTP is a convenience method that uses the HTTP-specific taint configuration
 func (h *HealthChecker) TaintHTTP() {
 	h.Taint(httpTaintConfig)
@@ -952,20 +900,18 @@ func (h *HealthChecker) TaintBlockLag(detail string) {
 	h.Taint(cfg)
 }
 
-// RemoveTaint lifts any taint at once and cancels its pending removal.
-func (h *HealthChecker) RemoveTaint() {
-	h.mu.Lock()
-	h.removeTaintLocked()
-	h.mu.Unlock()
-	h.logRemoved()
-}
-
-func (h *HealthChecker) removeTaintLocked() {
+// cancelRemovalLocked stops the pending taint removal; the new gen invalidates
+// one that already fired, or a probe in flight.
+func (h *HealthChecker) cancelRemovalLocked() {
 	if h.taint.removalTimer != nil {
 		h.taint.removalTimer.Stop()
 		h.taint.removalTimer = nil
 	}
 	h.taint.gen++
+}
+
+func (h *HealthChecker) removeTaintLocked() {
+	h.cancelRemovalLocked()
 	h.endTaintLocked(time.Now())
 	h.isTainted.Store(false)
 }
@@ -998,15 +944,4 @@ func (h *HealthChecker) lagging() bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.isTainted.Load() && h.taint.cfg.CloseSessions
-}
-
-func (h *HealthChecker) BlockNumber() uint64 {
-	if s := h.sample.Load(); s != nil {
-		return s.block
-	}
-	return 0
-}
-
-func (h *HealthChecker) setBlockNumber(block uint64, at time.Time) {
-	h.recordSample(blockSample{block: block, at: at})
 }

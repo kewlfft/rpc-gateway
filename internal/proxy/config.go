@@ -25,8 +25,6 @@ type WebSocketConnection struct {
 }
 
 // ConnectionConfig holds HTTP and/or WebSocket endpoints for a provider.
-// Named types (vs anonymous nested structs) keep YAML tags clear and allow
-// Go 1.27 promoted-field struct literals if these are embedded later.
 type ConnectionConfig struct {
 	HTTP      HTTPConnection      `yaml:"http"`
 	WebSocket WebSocketConnection `yaml:"websocket"`
@@ -41,15 +39,15 @@ type NodeProviderConfig struct {
 // Config defines the configuration for a proxy instance
 type Config struct {
 	// Path prefix for this proxy (e.g., "eth", "bsc")
-	Path string `yaml:"path"`
+	Path string
 	// Chain type (e.g., "evm", "solana", "tron")
-	ChainType string `yaml:"chainType,omitempty"`
+	ChainType string
 	// Request timeout for upstream calls
-	Timeout time.Duration `yaml:"timeout"`
+	Timeout time.Duration
 	// Health check configuration
-	HealthChecks HealthCheckConfig `yaml:"healthChecks"`
+	HealthChecks HealthCheckConfig
 	// List of RPC providers to use
-	Targets []NodeProviderConfig `yaml:"targets"`
+	Targets []NodeProviderConfig
 	// Logger instance
 	Logger *slog.Logger
 	// Index of the path for incremental staggering of health checks

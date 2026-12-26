@@ -112,8 +112,8 @@ func (c Config) validate() error {
 			return fmt.Errorf("invalid config: duplicate path %q", p.Path)
 		}
 		paths[p.Path] = true
-		if timeout, err := time.ParseDuration(p.Timeout); err != nil || timeout <= 0 {
-			return fmt.Errorf("invalid config: path %q: timeout %q must be a positive duration", p.Path, p.Timeout)
+		if p.Timeout <= 0 {
+			return fmt.Errorf("invalid config: path %q: timeout must be a positive duration", p.Path)
 		}
 		if p.HealthChecks.Interval <= 0 {
 			return fmt.Errorf("invalid config: path %q: healthChecks.interval must be a positive duration", p.Path)
@@ -162,17 +162,9 @@ func newLogger(level slog.Level) *slog.Logger {
 }
 
 func NewRPCGateway(config Config) (*RPCGateway, error) {
-	// Set log level based on LOG_LEVEL environment variable
-	logLevelStr := strings.ToLower(os.Getenv("LOG_LEVEL"))
-	logLevelMap := map[string]slog.Level{
-		"debug": slog.LevelDebug,
-		"info":  slog.LevelInfo,
-		"warn":  slog.LevelWarn,
-		"error": slog.LevelError,
-	}
-	logLevel, exists := logLevelMap[logLevelStr]
-	if !exists {
-		logLevel = slog.LevelWarn // Default to warn
+	var logLevel slog.Level
+	if logLevel.UnmarshalText([]byte(os.Getenv("LOG_LEVEL"))) != nil {
+		logLevel = slog.LevelWarn
 	}
 
 	if err := config.validate(); err != nil {
@@ -188,29 +180,15 @@ func NewRPCGateway(config Config) (*RPCGateway, error) {
 
 	// Create health check managers and proxies for each proxy config
 	for i, proxyConfig := range config.Proxies {
-		timeout, err := time.ParseDuration(proxyConfig.Timeout)
-		if err != nil {
-			return nil, fmt.Errorf("invalid timeout: %w", err)
-		}
-
-		// Create proxy configuration
-		proxyCfg := proxy.Config{
+		proxies[proxyConfig.Path] = proxy.NewProxy(proxy.Config{
 			Path:         proxyConfig.Path,
 			ChainType:    proxyConfig.ChainType,
-			Timeout:      timeout,
+			Timeout:      proxyConfig.Timeout,
 			HealthChecks: proxyConfig.HealthChecks,
 			Targets:      proxyConfig.Targets,
 			Logger:       logger,
-			PathIndex:    i, // Pass the path index for incremental staggering
-		}
-
-		// Create proxy
-		p, err := proxy.NewProxy(proxyCfg)
-		if err != nil {
-			return nil, fmt.Errorf("failed to create proxy: %w", err)
-		}
-
-		proxies[proxyConfig.Path] = p
+			PathIndex:    i, // staggers the paths' health checks
+		})
 	}
 
 	// Randomize providers if enabled

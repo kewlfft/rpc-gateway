@@ -29,8 +29,7 @@ func newLagManager(t *testing.T, names ...string) *HealthCheckManager {
 	for _, n := range names {
 		config.Targets = append(config.Targets, httpTarget(n, "http://"+n))
 	}
-	hcm, err := NewHealthCheckManager(config)
-	require.NoError(t, err)
+	hcm := NewHealthCheckManager(config)
 	t.Cleanup(hcm.Stop) // cancel taint-removal timers
 	return hcm
 }
@@ -150,8 +149,7 @@ func TestBlockLagLeaderNotConfirmedByItsOwnEndpoints(t *testing.T) {
 		{Name: "bogus", Connection: ConnectionConfig{HTTP: HTTPConnection{URL: "http://x"}, WebSocket: WebSocketConnection{URL: "ws://x"}}},
 		httpTarget("a", "http://a"), httpTarget("b", "http://b"),
 	}
-	hcm, err := NewHealthCheckManager(config)
-	require.NoError(t, err)
+	hcm := NewHealthCheckManager(config)
 	t.Cleanup(hcm.Stop)
 
 	hcm.GetHealthChecker("bogus", "http").setBlockNumber(5000, t0)
@@ -187,8 +185,7 @@ func TestBlockLagTaintsTheLaggingEndpointOnly(t *testing.T) {
 		{Name: "a", Connection: ConnectionConfig{HTTP: HTTPConnection{URL: "http://a"}, WebSocket: WebSocketConnection{URL: "ws://a"}}},
 		{Name: "b", Connection: ConnectionConfig{HTTP: HTTPConnection{URL: "http://b"}}},
 	}
-	hcm, err := NewHealthCheckManager(config)
-	require.NoError(t, err)
+	hcm := NewHealthCheckManager(config)
 	t.Cleanup(hcm.Stop)
 	aHTTP, aWS, bHTTP := hcm.GetHealthChecker("a", "http"), hcm.GetHealthChecker("a", "websocket"), hcm.GetHealthChecker("b", "http")
 
@@ -246,8 +243,7 @@ func newUpstreamManager(t *testing.T, ups map[string]*evmUpstream) *HealthCheckM
 	for name, u := range ups {
 		config.Targets = append(config.Targets, httpTarget(name, u.URL))
 	}
-	hcm, err := NewHealthCheckManager(config)
-	require.NoError(t, err)
+	hcm := NewHealthCheckManager(config)
 	t.Cleanup(hcm.Stop)
 	return hcm
 }
@@ -280,8 +276,7 @@ func TestChainIDConflictStopsThePath(t *testing.T) {
 	config.Path = t.Name()
 	config.Logger = quietLogger
 	config.Targets = []NodeProviderConfig{httpTarget("a", ups["a"].URL), httpTarget("wrong", ups["wrong"].URL)}
-	p, err := NewProxy(config)
-	require.NoError(t, err)
+	p := NewProxy(config)
 	t.Cleanup(p.hcm.Stop)
 	a, wrong := p.hcm.GetHealthChecker("a", "http"), p.hcm.GetHealthChecker("wrong", "http")
 
@@ -321,8 +316,7 @@ func TestChainIDOutlierExcludedByMajority(t *testing.T) {
 	config.Targets = []NodeProviderConfig{
 		httpTarget("wrong", ups["wrong"].URL), httpTarget("a", ups["a"].URL), httpTarget("b", ups["b"].URL),
 	}
-	p, err := NewProxy(config)
-	require.NoError(t, err)
+	p := NewProxy(config)
 	t.Cleanup(p.hcm.Stop)
 
 	for _, n := range []string{"wrong", "a", "b"} {
@@ -378,8 +372,7 @@ func TestNetworkVotesCountPerProvider(t *testing.T) {
 		{Name: "wrong", Connection: ConnectionConfig{HTTP: HTTPConnection{URL: "http://w"}, WebSocket: WebSocketConnection{URL: "ws://w"}}},
 		httpTarget("a", "http://a"), httpTarget("b", "http://b"),
 	}
-	hcm, err := NewHealthCheckManager(config)
-	require.NoError(t, err)
+	hcm := NewHealthCheckManager(config)
 	t.Cleanup(hcm.Stop)
 	hcm.GetHealthChecker("wrong", "http").setNetwork("56")
 	hcm.GetHealthChecker("wrong", "websocket").setNetwork("56")
@@ -421,8 +414,7 @@ func TestSolanaDevnetEndpointIsExcluded(t *testing.T) {
 		httpTarget("a", solana(380_000_000, mainnet)),
 		httpTarget("b", solana(380_000_000, mainnet)),
 	}
-	hcm, err := NewHealthCheckManager(config)
-	require.NoError(t, err)
+	hcm := NewHealthCheckManager(config)
 	t.Cleanup(hcm.Stop)
 	for _, n := range []string{"devnet", "a", "b"} {
 		hcm.GetHealthChecker(n, "http").CheckAndSetHealth()
@@ -445,8 +437,7 @@ func TestSolanaWebSocketInheritsProviderNetwork(t *testing.T) {
 		{Name: "a", Connection: ConnectionConfig{HTTP: HTTPConnection{URL: "http://a"}, WebSocket: WebSocketConnection{URL: "ws://a"}}},
 		httpTarget("b", "http://b"),
 	}
-	hcm, err := NewHealthCheckManager(config)
-	require.NoError(t, err)
+	hcm := NewHealthCheckManager(config)
 	t.Cleanup(hcm.Stop)
 	hcm.GetHealthChecker("devnet", "http").setNetwork("EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG")
 	hcm.GetHealthChecker("a", "http").setNetwork("5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d")
@@ -657,8 +648,7 @@ func TestSplitProviderIsAConflictUnlessOutvoted(t *testing.T) {
 		for _, n := range others {
 			config.Targets = append(config.Targets, httpTarget(n, "http://"+n))
 		}
-		hcm, err := NewHealthCheckManager(config)
-		require.NoError(t, err)
+		hcm := NewHealthCheckManager(config)
 		t.Cleanup(hcm.Stop)
 		for _, c := range hcm.checkers {
 			c.setNetwork("1")

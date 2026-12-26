@@ -92,11 +92,9 @@ loop Healthcheck
     RPC Gateway->>Infura: Check health
 end
 Note right of RPC Gateway: Routes only to healthy targets
-loop Configurable Retries
 RPC Gateway->>Alchemy: eth_call?
 Alchemy-->>RPC Gateway: ERROR
-end
-Note right of RPC Gateway: RPC Call is rerouted after failing retries
+Note right of RPC Gateway: RPC call is rerouted to the next provider
 RPC Gateway->>Infura: eth_call?
 Infura-->>RPC Gateway: {"result":[...]}
 RPC Gateway-->>Alice: {"result":[...]}
@@ -104,7 +102,7 @@ RPC Gateway-->>Alice: {"result":[...]}
 
 ## Development
 
-Make sure the test pass
+Make sure the tests pass
 ```console
 go test -v ./...
 ```

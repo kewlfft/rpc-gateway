@@ -43,13 +43,8 @@ func (p *Proxy) RandomizeProviders() {
 }
 
 // NewProxy creates a new proxy
-func NewProxy(config Config) (*Proxy, error) {
-	// Create health check manager
-	hcm, err := NewHealthCheckManager(config)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create health check manager: %w", err)
-	}
-
+func NewProxy(config Config) *Proxy {
+	hcm := NewHealthCheckManager(config)
 	proxy := &Proxy{
 		hcm:       hcm,
 		timeout:   config.Timeout,
@@ -61,29 +56,21 @@ func NewProxy(config Config) (*Proxy, error) {
 	// Create providers for each target with pre-allocated capacity
 	proxy.targets = make([]*NodeProvider, 0, len(config.Targets))
 	for _, target := range config.Targets {
-		p := NewNodeProvider(target, config.Timeout, config.Logger)
-		// Link health checkers directly to the node provider for high performance health checks
 		wsChecker := hcm.GetHealthChecker(target.Name, "websocket")
-		p.SetHealthCheckers(hcm.GetHealthChecker(target.Name, "http"), wsChecker)
+		p := NewNodeProvider(target, config.Timeout, config.Logger, hcm.GetHealthChecker(target.Name, "http"), wsChecker)
 		if ws := p.GetWebSocketProxy(); ws != nil && wsChecker != nil {
-			wsChecker.SetUnhealthyCallback(func() {
+			wsChecker.onUnhealthy = func() {
 				if n := len(ws.closeSessions()); n > 0 {
 					config.Logger.Info("closed websocket sessions of unhealthy provider",
 						"path", config.Path, "name", target.Name, "sessions", n)
 				}
-			})
+			}
 		}
 		proxy.targets = append(proxy.targets, p)
 	}
 
 	// The health check manager is started by RPCGateway.Start()
-	return proxy, nil
-}
-
-// HasNodeProviderFailed checks if a provider has failed based on status code
-func (p *Proxy) HasNodeProviderFailed(statusCode int) bool {
-	// Consider any non-2xx status code as a failure
-	return statusCode < 200 || statusCode >= 300
+	return proxy
 }
 
 // isHopByHop reports whether a canonical header key applies to a single connection
@@ -212,14 +199,6 @@ func (p *Proxy) copyResponse(w http.ResponseWriter, resp *http.Response, head, b
 	return err
 }
 
-// getConnectionType determines the connection type based on the request
-func (p *Proxy) getConnectionType(r *http.Request) string {
-	if websocket.IsWebSocketUpgrade(r) {
-		return "websocket"
-	}
-	return "http"
-}
-
 // maxSuspectFailures is how many providers a request may time out or get a 5xx
 // on before failover stops: by then the request itself is the likely cause.
 // A 408 counts as a 5xx here and below.
@@ -247,32 +226,26 @@ type requestState struct {
 // count once, and a success during the attempt usually voids its failure.
 // Connection errors, timeouts included, say something about the provider and always taint.
 func (p *Proxy) handleProviderFailure(target *NodeProvider, r *http.Request, rs *requestState, suspect bool, start time.Time, statusCode int, err error) {
-	name := target.Name()
-	duration := time.Since(start).Milliseconds()
-
-	connectionType := p.getConnectionType(r)
 	if suspect {
 		rs.suspect++
 	}
-	if hc := target.HealthChecker(connectionType); hc != nil {
-		switch {
-		case !suspect:
-			hc.TaintHTTP()
-		case rs.suspect == 1 && hc.suspectFailures.CompareAndSwap(rs.seen, rs.seen+1) && rs.seen+1 >= suspectTaintThreshold:
-			hc.suspectFailures.Store(0)
-			hc.TaintHTTP()
-		}
+	hc := target.httpChecker
+	switch {
+	case !suspect:
+		hc.taintLiveFailure(err)
+	case rs.suspect == 1 && hc.suspectFailures.CompareAndSwap(rs.seen, rs.seen+1) && rs.seen+1 >= suspectTaintThreshold:
+		hc.suspectFailures.Store(0)
+		hc.TaintHTTP()
 	}
 
 	p.logger.Debug("provider failed, trying next",
-		"provider", name,
+		"provider", target.Name(),
 		"status", statusCode,
 		"error", err,
 		"method", r.Method,
 		"upstream_path", r.URL.Path,
 		"path", p.hcm.path,
-		"duration_ms", duration,
-		"connectionType", connectionType,
+		"duration_ms", time.Since(start).Milliseconds(),
 	)
 }
 
@@ -492,8 +465,7 @@ func (p *Proxy) forwardRequest(w http.ResponseWriter, r *http.Request, rs *reque
 		return forwardRetry
 	}
 
-	// Check for non-2xx status codes
-	if p.HasNodeProviderFailed(resp.StatusCode) && !p.isClientError(resp.StatusCode) {
+	if (resp.StatusCode < 200 || resp.StatusCode >= 300) && !p.isClientError(resp.StatusCode) {
 		if isRefusal(resp.StatusCode) {
 			p.logger.Debug("provider refused request, trying next",
 				"provider", name,
@@ -507,11 +479,8 @@ func (p *Proxy) forwardRequest(w http.ResponseWriter, r *http.Request, rs *reque
 			"status", resp.StatusCode,
 			"method", r.Method,
 			"url", urlPath)
-		if resp.StatusCode == http.StatusTooManyRequests {
-			hc.TaintRateLimited(retryAfter(resp.Header)) // handleProviderFailure's taint is then a no-op
-		}
 		suspect := resp.StatusCode != http.StatusTooManyRequests // a 5xx or 408; a 429 is about the provider
-		p.handleProviderFailure(target, r, rs, suspect, start, resp.StatusCode, nil)
+		p.handleProviderFailure(target, r, rs, suspect, start, resp.StatusCode, statusError(resp))
 		return forwardRetry
 	}
 
@@ -531,11 +500,12 @@ func (p *Proxy) forwardRequest(w http.ResponseWriter, r *http.Request, rs *reque
 		return forwardRetry
 	}
 	if limited {
-		hc.TaintRateLimited(retryAfter(resp.Header))
+		err := &rateLimitedError{retryAfter(resp.Header)}
 		if !last || len(p.withTainted(rs, "http")) > len(rs.providers) {
-			p.handleProviderFailure(target, r, rs, false, start, resp.StatusCode, &rateLimitedError{})
+			p.handleProviderFailure(target, r, rs, false, start, resp.StatusCode, err)
 			return forwardRetry
 		}
+		hc.taintLiveFailure(err)
 	}
 
 	// The provider answered: earlier timeouts or 5xx on it were the requests' own
@@ -572,8 +542,10 @@ func (p *Proxy) forwardRequest(w http.ResponseWriter, r *http.Request, rs *reque
 // ServeHTTP forwards the request to the first healthy provider, failing over on errors.
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
-	connType := p.getConnectionType(r)
-	isWebSocket := connType == "websocket"
+	isWebSocket, connType := websocket.IsWebSocketUpgrade(r), "http"
+	if isWebSocket {
+		connType = "websocket"
+	}
 
 	var bodyBytes []byte
 	if !isWebSocket {
@@ -652,11 +624,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			targetConn, err := wsProxy.createNewConnection()
 			if err != nil {
 				if hc := target.HealthChecker(connType); hc != nil {
-					if rl, ok := errors.AsType[*rateLimitedError](err); ok {
-						hc.TaintRateLimited(rl.wait)
-					} else {
-						hc.TaintHTTP()
-					}
+					hc.taintLiveFailure(err)
 				}
 				p.logger.Debug("WebSocket connection failed, trying next provider",
 					"failed_provider", name,

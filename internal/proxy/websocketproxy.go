@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -233,19 +234,8 @@ func (p *WebSocketProxy) serve(w http.ResponseWriter, r *http.Request, targetCon
 
 // createNewConnection dials a new upstream WebSocket connection.
 func (p *WebSocketProxy) createNewConnection() (*websocket.Conn, error) {
-	dialer := websocket.Dialer{
-		HandshakeTimeout:  p.timeout,
-		ReadBufferSize:    bufferSize,
-		WriteBufferSize:   bufferSize,
-		EnableCompression: true,
-	}
-
-	conn, resp, err := dialer.Dial(p.targetURL, nil)
-	if resp != nil {
-		_ = resp.Body.Close() // handshake response: nothing to read
-	}
+	conn, err := dialWebSocket(context.Background(), p.targetURL, p.timeout)
 	if err != nil {
-		err = dialError(err, resp)
 		p.logger.Error("failed to create new connection", "error", err)
 		return nil, err
 	}

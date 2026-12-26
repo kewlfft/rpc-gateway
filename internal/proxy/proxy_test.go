@@ -254,8 +254,7 @@ func TestProxyResponsesDoNotLeakInternalHeaders(t *testing.T) {
 			})
 		}
 		config.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
-		p, err := NewProxy(config)
-		require.NoError(t, err)
+		p := NewProxy(config)
 		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"jsonrpc":"2.0","id":7,"method":"eth_chainId"}`))
 		req.Header.Set("Content-Type", "application/json")
 		rr := httptest.NewRecorder()
@@ -305,8 +304,7 @@ func TestProxyUpstreamHeaders(t *testing.T) {
 		{Name: "a", Connection: ConnectionConfig{HTTP: HTTPConnection{URL: a.URL, Headers: map[string]string{"X-Api-Key": "key-a"}}}},
 		{Name: "b", Connection: ConnectionConfig{HTTP: HTTPConnection{URL: strings.Replace(b.URL, "http://", "http://user:pass@", 1)}}},
 	}
-	p, err := NewProxy(config)
-	require.NoError(t, err)
+	p := NewProxy(config)
 
 	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"eth_chainId"}`))
 	req.Header.Set("X-Client", "c1")

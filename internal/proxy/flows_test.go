@@ -43,8 +43,7 @@ func newTestProxy(t *testing.T, chainType string, targets ...NodeProviderConfig)
 // with the test.
 func newProxy(t *testing.T, config Config) *Proxy {
 	t.Helper()
-	p, err := NewProxy(config)
-	require.NoError(t, err)
+	p := NewProxy(config)
 	t.Cleanup(func() {
 		p.hcm.Stop()
 		for _, hc := range p.hcm.checkers {
@@ -231,8 +230,7 @@ func wsGateway(tb testing.TB, upstreamURL string, ping ...time.Duration) *httpte
 	config.Targets = []NodeProviderConfig{{Name: "p", Connection: ConnectionConfig{
 		WebSocket: WebSocketConnection{URL: "ws" + strings.TrimPrefix(upstreamURL, "http")},
 	}}}
-	p, err := NewProxy(config)
-	require.NoError(tb, err)
+	p := NewProxy(config)
 	if len(ping) > 0 {
 		p.targets[0].GetWebSocketProxy().pingInterval = ping[0]
 	}
@@ -671,8 +669,7 @@ func TestUnhealthyProviderClosesOpenWebSocketSessions(t *testing.T) {
 				{Name: "p", Connection: ConnectionConfig{HTTP: HTTPConnection{URL: "http://p"}, WebSocket: WebSocketConnection{URL: wsURL}}},
 				{Name: "q", Connection: ConnectionConfig{HTTP: HTTPConnection{URL: "http://q"}, WebSocket: WebSocketConnection{URL: wsURL}}},
 			}
-			p, err := NewProxy(config)
-			require.NoError(t, err)
+			p := NewProxy(config)
 			t.Cleanup(p.hcm.Stop)
 			gw := httptest.NewServer(p)
 			t.Cleanup(gw.Close)

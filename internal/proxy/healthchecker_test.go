@@ -499,8 +499,7 @@ func TestChecksStayInStepDespiteSlowEndpoint(t *testing.T) {
 		config.Logger = quietLogger
 		config.HealthChecks.Interval = 200 * time.Millisecond
 		config.Targets = []NodeProviderConfig{httpTarget("slow", slowURL), httpTarget("fast", fastURL)}
-		hcm, err := NewHealthCheckManager(config)
-		require.NoError(t, err)
+		hcm := NewHealthCheckManager(config)
 		ctx, cancel := context.WithCancel(t.Context())
 		hcm.Start(ctx)
 		time.Sleep(1100 * time.Millisecond) // ~6 cycles: drift would reach 6 × 60-120 ms
@@ -649,6 +648,33 @@ func TestSolanaWebSocketCheckUsesSubscriptionsOnly(t *testing.T) {
 	assert.Empty(t, hc.Network())
 }
 
+// A Solana notification without a slot, or of another kind, fails the check.
+func TestSolanaWebSocketBadNotification(t *testing.T) {
+	for _, msg := range []string{
+		`{"method":"slotNotification","params":{"result":{"slot":null}}}`,
+		`{"method":"slotNotification"}`,
+		`{"method":"rootNotification","params":{"result":{"slot":5}}}`,
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_, _, _ = conn.ReadMessage()
+			_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"jsonrpc":"2.0","id":1,"result":7}`))
+			_ = conn.WriteMessage(websocket.TextMessage, []byte(msg))
+			_, _, _ = conn.ReadMessage()
+		}))
+		t.Cleanup(srv.Close)
+		hc := NewHealthChecker(HealthCheckerConfig{Logger: quietLogger, URL: "ws" + strings.TrimPrefix(srv.URL, "http"), Name: "p",
+			Path: t.Name(), Timeout: time.Second, ChainType: "solana", ConnectionType: "websocket"})
+		t.Cleanup(hc.Stop)
+		_, _, err := hc.Check()
+		assert.ErrorContains(t, err, "unexpected slot notification", msg)
+	}
+}
+
 // A rate-limit error in a 200 response gets the probed rate-limit taint, as a
 // 429 does, on the block-number check and on the eth_call probe alike.
 func TestHealthCheckRPCRateLimitGetsProbeTaint(t *testing.T) {
@@ -781,4 +807,23 @@ func TestCheckTimeoutIsPerCheck(t *testing.T) {
 		_, _, err := p.targets[0].httpChecker.Check()
 		assert.NoError(t, err)
 	})
+}
+
+func (h *HealthChecker) BlockNumber() uint64 {
+	if s := h.sample.Load(); s != nil {
+		return s.block
+	}
+	return 0
+}
+
+func (h *HealthChecker) setBlockNumber(block uint64, at time.Time) {
+	h.recordSample(blockSample{block: block, at: at})
+}
+
+// RemoveTaint lifts any taint at once and cancels its pending removal.
+func (h *HealthChecker) RemoveTaint() {
+	h.mu.Lock()
+	h.removeTaintLocked()
+	h.mu.Unlock()
+	h.logRemoved()
 }

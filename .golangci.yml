@@ -53,13 +53,6 @@ linters:
       - std-error-handling
     rules:
       - linters:
-          - dupl
-          - errcheck
-          - ineffassign
-          - mnd
-          - revive
-        path: test_utils.go
-      - linters:
           - bodyclose # WebSocket handshake responses have no body to close
           - dupl
           - errcheck
@@ -71,10 +64,6 @@ linters:
       - linters:
           - thelper # the body of a test run on the fake clock is not a helper
         source: bubble\(t, func
-    paths:
-      - third_party$
-      - builtin$
-      - examples$
 issues:
   max-issues-per-linter: 0
   max-same-issues: 0
@@ -84,7 +73,3 @@ formatters:
     - goimports
   exclusions:
     generated: lax
-    paths:
-      - third_party$
-      - builtin$
-      - examples$
